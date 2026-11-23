@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex"><title>SICH-S3 recovery</title>
+<style>
+:root{--g:#081008;--p:#0f1d0f;--f:#8fe388;--d:#3f6e3b;--a:#d2ffb0;color-scheme:dark}
+*{box-sizing:border-box}body{margin:0;background:var(--g);color:var(--f);font:14px/1.5 ui-monospace,Consolas,Menlo,monospace;min-height:100vh}
+body:after{content:"";position:fixed;inset:0;pointer-events:none;background:repeating-linear-gradient(transparent 0 2px,rgba(143,227,136,.04) 2px 3px)}
+header{background:var(--p);padding:12px 18px;display:flex;gap:14px;align-items:baseline}
+header b{color:var(--a);font-size:20px;letter-spacing:.12em}header span{color:var(--d)}
+.hz{height:5px;background:repeating-linear-gradient(135deg,rgba(210,255,176,.55) 0 5px,transparent 5px 10px)}
+main{max-width:620px;margin:0 auto;padding:22px 16px 60px}
+.box{border:1px solid var(--d);border-left:3px solid var(--a);padding:16px 18px;margin-bottom:14px}
+h2{margin:0 0 10px;font-size:14px;letter-spacing:.12em;color:var(--a)}
+p{margin:6px 0}.dim{color:var(--d)}.hot{color:var(--a)}
+input,button{font:inherit}input{background:var(--g);border:1px solid var(--d);color:var(--a);padding:9px 10px;width:100%;margin:6px 0}
+input:focus{outline:none;border-color:var(--a)}
+button{background:#13250f;color:var(--a);border:2px solid var(--a);padding:8px 16px;cursor:pointer;margin:6px 8px 0 0}
+button.solid{background:var(--a);color:var(--g);font-weight:700}button:disabled{opacity:.45}
+:focus-visible{outline:2px solid var(--a);outline-offset:2px}
+ul{list-style:none;padding:0;margin:8px 0}li button{width:100%;display:flex;justify-content:space-between;border:1px solid var(--d);background:rgba(143,227,136,.06);color:var(--f);margin:4px 0}
+.err{color:var(--a);min-height:20px}
+</style></head><body>
+<header><b>SICH</b><span>S3 &middot; RECOVERY</span></header><div class="hz"></div>
+<main id="m"></main>
+<script>
+/*SICHCRYPTO*/
+(function(){
+var m=document.getElementById('m');
+var ua=/^uk|^ru/.test(navigator.language||'');
+function t(e,u){return ua?u:e}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+function api(p,b,raw){var o={headers:{'X-SICH':'1'},credentials:'same-origin',cache:'no-store'};
+ if(b!==undefined){o.method='POST';if(raw){o.body=b;o.headers['Content-Type']='application/octet-stream'}else{o.headers['Content-Type']='application/json';o.body=JSON.stringify(b)}}
+ return fetch(p,o).then(function(r){return r.json().catch(function(){return{}}).then(function(j){if(!r.ok){var e=new Error(j.msg||j.error||('HTTP '+r.status));e.status=r.status;e.data=j;throw e}return j})})}
+var useCode=true,pwOk=true;
+function login(msg){
+ api('/api/auth').then(function(a){pwOk=a.pw!==false;draw(!pwOk||(!!a.otp&&useCode),msg)}).catch(function(){draw(false,msg||t('No answer from the device.','Пристрій не відповідає.'))});
+ function draw(code,msg){
+ m.innerHTML='<div class="box"><h2>'+t('LOG IN','ВХІД')+'</h2><p class="dim">'+t('The full panel is not on the SD card (or the card is out). This built-in page can install it and connect Wi-Fi.','Повної панелі немає на SD-карті (або карту вийнято). Ця вбудована сторінка може встановити її та підключити Wi-Fi.')+'</p>'+
+ (code?'<p>'+t('Enter the 6-digit code shown on the device screen.','Введіть 6-значний код з екрана пристрою.')+'</p>':'')+
+ '<form id="f"><input id="pw" '+(code?'type="text" inputmode="numeric" pattern="[0-9 ]{6,7}" maxlength="7" autocomplete="one-time-code" placeholder="'+t('6-digit code','6-значний код')+'"':'type="password" placeholder="'+t('Password (SETTINGS > WEB PANEL)','Пароль (НАЛАШТУВАННЯ > ВЕБПАНЕЛЬ)')+'" autocomplete="current-password"')+' required><div class="err" id="e">'+esc(msg||'')+'</div><button class="solid" id="go">'+t('Log in','Увійти')+'</button></form>'+
+ (pwOk?'<p class="dim"><a href="#" id="sw" style="color:var(--a)">'+(code?t('use the password instead','увійти паролем'):t('use a code from the device screen','увійти кодом з екрана'))+'</a></p>':'')+'</div>';
+ var sw=document.getElementById('sw');if(sw)sw.onclick=function(ev){ev.preventDefault();useCode=!code;login()};
+ document.getElementById('pw').focus();
+ document.getElementById('f').onsubmit=function(ev){ev.preventDefault();var pe=document.getElementById('pw'),pw=pe.value,e=document.getElementById('e'),b=document.getElementById('go');b.disabled=true;e.textContent=t('Checking…','Перевіряю…');
+  api('/api/auth').then(function(a){if(a.lock)throw{status:429,data:a};
+   if(a.in){main();throw{skip:1}}
+   var oc=!!a.otp&&(useCode||a.pw===false);
+   if((oc&&a.otp.fresh)||(a.pw===false&&!a.otp))throw{fresh:1};
+   var c=oc?{salt:a.otp.salt,iter:a.otp.iter,nonce:a.nonce}:a;
+   return api('/api/login',{nonce:a.nonce,proof:SC.proof(oc?pw.replace(/\s+/g,''):pw,c)})}).then(main).catch(function(x){b.disabled=false;
+   if(x.skip)return;
+   if(x.fresh||(x.status===401&&x.data&&x.data.error==='code expired')){e.textContent=t('The code has changed: type the new one from the device screen.','Код змінився: введіть новий з екрана пристрою.');pe.value='';pe.focus();return}
+   e.textContent=x.status===403?(code?t('Wrong or old code: look at the device screen again.','Невірний або старий код: подивіться на екран пристрою ще раз.'):t('Wrong password.','Невірний пароль.')):x.status===429?t('Locked for ','Заблоковано на ')+Math.ceil((x.data.lock||0)/1000)+' s':x.status===401?t('The challenge expired. Try again.','Запит застарів. Спробуйте ще раз.'):t('No answer from the device.','Пристрій не відповідає.')})};
+ }
+}
+function main(){
+ api('/api/auth').then(function(a){
+  m.innerHTML='<div class="box"><h2>'+t('WEB PANEL','ВЕБПАНЕЛЬ')+'</h2><p>'+(a.panel?t('Installed: ','Встановлено: ')+'<span class="hot">v'+Math.floor(a.panel/100)+'.'+('0'+a.panel%100).slice(-2)+'</span> &middot; <a href="/" style="color:var(--a)">'+t('open it','відкрити')+'</a>':'<span class="hot">'+t('not installed','не встановлена')+'</span>')+'</p>'+
+  '<p class="dim">'+t('Choose sich-web.pkg. It is checked (signature) and stored encrypted on the SD card.','Оберіть sich-web.pkg. Пакет перевіряється (підпис) і зберігається на SD-карті зашифрованим.')+'</p>'+
+  '<input type="file" id="pk" accept=".pkg"><button class="solid" id="up">'+t('Install','Встановити')+'</button><div class="err" id="ue"></div></div>'+
+  '<div class="box"><h2>WI-FI</h2><p class="dim" id="ws"></p><button id="sc">'+t('Scan','Шукати')+'</button><ul id="nl"></ul><div id="jf"></div></div>'+
+  '<div class="box"><h2>'+t('DEVICE','ПРИСТРІЙ')+'</h2><button id="rb">'+t('Restart','Перезапустити')+'</button> <button id="lo">'+t('Log out','Вийти')+'</button></div>';
+  document.getElementById('up').onclick=function(){var f=document.getElementById('pk').files[0],e=document.getElementById('ue');if(!f)return;e.textContent=t('Installing…','Встановлюю…');
+   api('/api/webpkg',f,true).then(function(r){e.textContent=r.msg;setTimeout(function(){location.href='/'},1500)}).catch(function(x){e.textContent=x.message})};
+  document.getElementById('sc').onclick=function(){api('/api/wifi/scan',{}).then(poll).catch(function(x){document.getElementById('ws').textContent=x.message})};
+  document.getElementById('rb').onclick=function(){if(!confirm(t('Restart the device?','Перезапустити пристрій?')))return;api('/api/reboot',{});m.innerHTML='<div class="box">'+t('Restarting…','Перезапуск…')+'</div>';setTimeout(function(){location.reload()},22000)};
+  document.getElementById('lo').onclick=function(){api('/api/logout',{}).then(function(){login()})};
+  wifi();
+ }).catch(function(){login()});
+}
+function wifi(){api('/api/wifi').then(function(w){show(w)}).catch(function(x){if(x.status===401)login()})}
+function poll(w){show(w);if(w.scan===1)setTimeout(function(){api('/api/wifi').then(poll)},1200)}
+function show(w){var s=document.getElementById('ws');if(!s)return;
+ s.textContent=w.connected?t('Connected: ','Підключено: ')+w.ssid+' · '+w.ip:w.ssid?w.ssid+' · '+t('not connected','не підключено'):t('No home network saved.','Домашню мережу не збережено.');
+ var l=document.getElementById('nl');l.innerHTML=(w.nets||[]).map(function(n){return'<li><button data-s="'+esc(n.s)+'" data-l="'+(n.l?1:0)+'"><span>'+esc(n.s)+'</span><span class="dim">'+n.r+' dBm</span></button></li>'}).join('');
+ Array.prototype.forEach.call(l.querySelectorAll('button'),function(b){b.onclick=function(){var ss=b.getAttribute('data-s'),lk=b.getAttribute('data-l')==='1';
+  document.getElementById('jf').innerHTML='<p class="hot">'+esc(ss)+'</p>'+(lk?'<input id="jp" type="password" placeholder="'+t('Wi-Fi password','Пароль Wi-Fi')+'">':'')+'<button class="solid" id="jc">'+t('Connect','Підключити')+'</button>';
+  document.getElementById('jc').onclick=function(){var p=document.getElementById('jp');api('/api/wifi/connect',{ssid:ss,pass:p?p.value:''}).then(function(){document.getElementById('jf').innerHTML='<p>'+t('Connecting…','Підключаю…')+'</p>';setTimeout(wifi,6000)}).catch(function(x){document.getElementById('jf').innerHTML+='<p class="err">'+esc(x.message)+'</p>'})}}})}
+api('/api/auth').then(function(a){a.in?main():login()}).catch(function(){login(t('No answer from the device.','Пристрій не відповідає.'))});
+})();
+</script></body></html>
