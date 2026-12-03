@@ -4,9 +4,13 @@
 //  The device key (seccore.h) seals the chat history, tracks, ORLYK state and the web panel.
 //  Before v2 it sat PLAIN in flash: one `esptool read_flash` gave it away.
 //
-//  Chip key: a random 256-bit HMAC key burned ONCE into eFuse KEY5 (purpose HMAC_UP, read-protected:
-//  only the chip's HMAC peripheral can use it, nobody can read it out). USB / web flashing keep
-//  working; a full erase + reflash gives a working device, only the personal data is gone.
+//  Chip key: a random 256-bit HMAC key burned ONCE into a free eFuse key block (KEY5, else KEY4; KEY0..KEY3 stay
+//  free for flash encryption / Secure Boot;
+//  purpose HMAC_UP, read-protected: only the chip's HMAC peripheral can use it, nobody can read it out). Only
+//  together with a PIN (never alone). Only OUR key: the block our record names, or a free one burned by protect();
+//  a block found already holding an HMAC key is never used (it may be a key someone burned and knows).
+//  USB / web flashing keep working; a full erase + reflash gives a working device, only the personal data is gone
+//  (a later binding takes the other block; with both used: a long passphrase only).
 //
 //  Wrapping (AES-256-GCM, record A/B in the key area of the "spiffs" partition, sectors 2 and 3):
 //    no PIN : KEK0 = HKDF(HMAC_chip("SICH T0 v1" || salt))      -> a flash copy is useless without the chip
@@ -46,7 +50,7 @@ bool locked();                   // LOCKED (or FOREIGN / BROKEN: nothing persona
 bool chipBound();                // the device key is tied to this chip
 bool pinSet();
 bool duressSet();
-int  chipKey();                  // 1 = our chip key is burned, 0 = KEY5 is free (can bind), -1 = cannot
+int  chipKey();                  // 1 = our record uses its chip key, 0 = a free key block (can bind), -1 = cannot
 int  fails();                    // wrong tries in a row
 uint32_t waitMs();               // time before the next try is accepted (0 = now)
 const char* why();               // the last error, "" = none

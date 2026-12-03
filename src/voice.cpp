@@ -413,6 +413,7 @@ const char* lastError()   { return s_err; }
 
 bool pttDown() {
   s_err[0] = 0;
+  if (!s_q2) { strcpy(s_err, "no voice on this device"); return false; }   // begin() never ran (Heltec V4)
   if (!claim(IDLE, REC)) return false;
   buzzer::stopPcm();
   if (!audio::recStart(maxSeconds())) { strcpy(s_err, "microphone not ready"); s_state = IDLE; return false; }
@@ -429,7 +430,7 @@ void pttUp(bool cancel) {
 
 void play(uint32_t id) {
   if (s_state == PLAYING) { s_stop = true; return; }
-  if (s_state != IDLE) return;
+  if (s_state != IDLE || !s_q2) return;                 // !s_q2: begin() never ran (Heltec V4: no speaker)
   Msg m{J_PLAY, id}; xQueueSend(s_q2, &m, 0);
 }
 void stop() { if (s_state == PLAYING) s_stop = true; }

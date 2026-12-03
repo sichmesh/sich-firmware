@@ -29,8 +29,10 @@ enum State : uint8_t { OFF, WAITING, CONNECTED, PAIRING, READY };   // READY = p
 State state();
 uint32_t passkey();                                     // the code to show while a phone pairs (0 = none)
 const char* phoneName();                                // what the app said it runs on ("" = unknown)
+const char* phoneLang();                                // the app's language from HELLO ("uk" / "en", "" = not said)
 uint32_t offInMs();                                     // WAITING: time until the auto-off
 void forgetAll();                                       // drop every remembered phone
+bool hasBond();                                         // a phone is paired: Bluetooth stays on, waiting for it to come back
 uint32_t seq();                                         // grows with everything a screen shows
 
 // ORLYK through the phone (any task): post req (320 bytes) to url + "/v1/x" via the app.

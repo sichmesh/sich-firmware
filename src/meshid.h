@@ -96,6 +96,7 @@ struct Peer;
 // The old secret is kept 7 days for that only (nothing else is sent or shown in it).
 bool excluded(const uint8_t sid[v2::SID]);
 bool outMe();                   // a REKEY named us: we were excluded (the network goes on without us)
+bool takePreGone();             // our epoch jumped 2+ and dropped the prekey of our last NODE: send a NODE now (once)
 bool rekeyNow(const uint8_t (*sids)[v2::SID], int n);   // founder: exclude n (1..12) devices now
 int  rekeyBody(uint8_t* out);   // the last REKEY body to pass on (REKEY_BODY_N room); 0 = none / older than 7 days
 constexpr int REKEY_BODY_N = v2::REKEY_MIN + v2::SID * v2::REKEY_MAX_OUT + v2::SIG;
@@ -139,6 +140,7 @@ struct Evidence { bool any; uint32_t ctr, epoch; uint8_t flags; uint8_t h[32], s
 struct Peer {
   uint8_t  sid[v2::SID]; uint32_t id;   // id: the first 4 sid bytes, or the next 4 if those were taken first (shown, addressed)
   uint8_t  ed[32], x[32], pre[32]; uint32_t preEpoch; bool preOk;   // x / prekey: from its NODE (not kept in flash)
+  uint32_t preMs;                       // uptime when that NODE came (RAM)
   uint32_t boundAt, boundMs;            // the floor / uptime when we first checked its NODE (votes after 6 h, kept after 24 h)
   bool     loaded;                      // from the flash (known before this start)
   uint32_t lastMs, lastSeen;            // last checked frame: uptime / floor

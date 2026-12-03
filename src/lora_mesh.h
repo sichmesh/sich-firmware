@@ -38,9 +38,19 @@ float bwKHz();    void setBwKHz(float b);
 const char* profileName();       // the network shown on screen: "SICH"
 
 int   txPower();                 // SX1262 output power (dBm) as applied: never above the legal cap
-void  setTxPower(int dbm);       // -9..22, cut to the cap, applied live + persisted
+void  setTxPower(int dbm);       // CHIP_MIN..CHIP_MAX, cut to the cap, applied live + persisted
+#ifndef SICH_HELTEC_V4
 // E22-xxxM30S: the SX126x drives an external PA (~+8 dB): 22 dBm on the chip = ~30 dBm (1 W) at the antenna
 constexpr int PA_GAIN_DB = 8;
+constexpr int CHIP_MIN = -9, CHIP_MAX = 22;
+#else
+// Heltec V4: a GC1109 or KCT8103L front end, +7..+13 dB depending on the drive; 21 dBm in = 28 dBm out, its most
+constexpr int CHIP_MIN = -9, CHIP_MAX = 21;
+#endif
+int   paGain(int chip);          // the board's PA gain at this chip power (dB)
+int   outOf(int chip);           // dBm at the antenna connector for a chip power
+int   chipOf(int out);           // the highest chip power whose output is at most 'out' (CHIP_MIN if none)
+const char* femName();           // the PA / front end ("E22 PA", "GC1109", "KCT8103L")
 int   txPowerOut();              // dBm at the antenna connector (chip + PA)
 
 // ---- regions: where it may transmit and how strongly (ETSI EN 300 220 / ERC 70-03 / Ofcom IR 2030 / NKEK UA) ----
@@ -50,7 +60,7 @@ int   txPowerOut();              // dBm at the antenna connector (chip + PA)
 // REG_FREE: the user's own choice, on the user's own responsibility: 850-930 MHz, the module's full power,
 //           no duty-cycle limit (chosen only with an explicit confirmation; the hardware rules stay)
 // The power cap is ERP: conducted = ERP + 2.15 - antenna gain (dBi). The E22 PA gain (PA_GAIN_DB) is Ebyte's
-// 22 -> 30 dBm figure, not a measured one.
+// 22 -> 30 dBm figure, not a measured one; the Heltec V4 FEM gains are Heltec's measured curves (paGain).
 enum Region : uint8_t { REG_868M = 0, REG_EU = 1, REG_UK = 2, REG_FREE = 3 };
 int   region();
 int   regionCount();
@@ -138,6 +148,7 @@ uint32_t airUsedMs();                       // our airtime in the last hour
 uint32_t airLimitMs();                      // what the band allows per hour (1 % / 10 %)
 uint32_t nodeId();               // our node id: the protocol v2 sid (meshid.h), 0 until the identity is loaded
 uint8_t  nodeRole(uint32_t id);   // mid::Role of a node in our network (0 = no certificate / unknown)
+bool     nodeDmKey(uint32_t id);  // its keys for a personal (end-to-end) message are here: its checked NODE with a prekey
 void     networkChanged();          // after a network was made / joined: the old network's queues go
 bool     certify(uint32_t id, uint8_t role);
 // founder (spec 13): exclude these devices (by the keys whose fingerprints were read): a new network secret, handed
@@ -216,7 +227,8 @@ void scan433(bool on);          // the 433 module sweeps 433.05-434.79 MHz all t
 bool scanning433();
 void sweep868(bool on);         // lend the 868 module to a 863-870 MHz sweep: mesh RX / TX pause until off
 bool sweeping868();
-bool paused();                  // the 868 module is sweeping (mesh paused)
+bool paused();                  // the 868 module is sweeping or scanning (mesh paused)
+bool scanning868();             // the 868 module is with the LoRa scanner (scan.h)
 bool ownNoise(float& dbm, uint32_t& seq);   // instant RSSI on our own channel between packets (seq grows per sample)
 
 }  // namespace mesh

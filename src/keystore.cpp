@@ -10,6 +10,7 @@
 #include "monocypher/monocypher.h"
 #ifndef KS_HOST
 #include <Arduino.h>
+#include <esp_bt.h>
 #include <WiFi.h>
 #include "esp_partition.h"
 #include "esp_efuse.h"
@@ -27,9 +28,9 @@ namespace plat {
 bool readAt(uint32_t off, void* b, size_t n);
 bool writeSector(uint32_t off, const void* b, size_t n);   // erase the 4 KB sector, then write
 bool eraseSector(uint32_t off);
-int  chipState();                                           // 1 ours, 0 free, -1 cannot
-bool chipBurn(const uint8_t k[32]);
-bool chipHmac(const void* m, size_t n, uint8_t out[32]);
+int  keyState(int b);                                       // eFuse KEY<b> (0..5): 1 an HMAC key (read-protected), 0 free, -1 other
+bool chipBurn(int b, const uint8_t k[32]);
+bool chipHmac(int b, const void* m, size_t n, uint8_t out[32]);
 void trueRandom(void* p, size_t n);
 uint32_t ms();
 void* bigAlloc(size_t n);
@@ -45,6 +46,8 @@ namespace {
 constexpr uint32_t OFF_A = 2 * 4096, OFF_B = 3 * 4096;      // in the key area of the "spiffs" partition
 constexpr char MAGIC[8] = {'S', 'I', 'C', 'H', 'K', 'S', '2', 0};
 enum : uint16_t { F_CHIP = 1, F_PIN = 2, F_RC = 4, F_DURESS = 8 };
+// which eFuse key block holds OUR chip key: flags bits 8..10 = 5 - block (0 = KEY5: the records made before this field)
+constexpr int BLK_SHIFT = 8; constexpr uint16_t BLK_MASK = 7u << BLK_SHIFT;
 
 struct Rec {
   char     magic[8];
@@ -62,20 +65,30 @@ struct Rec {
   uint8_t  sum[32];        // SHA-256 of everything above
 };
 static_assert(sizeof(Rec) <= 4096, "record > sector");
+int  recBlk(const Rec& r) { int v = (r.flags & BLK_MASK) >> BLK_SHIFT; return v <= 5 ? 5 - v : -1; }
+void setBlk(Rec& r, int b) { r.flags = (uint16_t)((r.flags & ~BLK_MASK) | ((5 - b) << BLK_SHIFT)); }
 
 Rec         s_rec;
 bool        s_have = false;
 State       s_state = PLAIN;
 const char* s_why = "";
 uint32_t    s_lastFail = 0;
-uint32_t    ARGON_KIB = 4096, T_CHIP = 2, T_NOCHIP = 6, CHAIN_MS = 1500;
+#ifdef SICH_HELTEC_V4
+uint32_t    ARGON_KIB = 1024;                  // Heltec V4: 2 MB of PSRAM in all (1 MiB keeps room for the rest)
+#else
+uint32_t    ARGON_KIB = 4096;
+#endif
+uint32_t    T_CHIP = 2, T_NOCHIP = 6, CHAIN_MS = 1500;
 void      (*s_beforeWipe)() = nullptr;         // main: stop the mesh first (no record is written while the sectors go)
 void      (*s_beforeRestart)() = nullptr;      // main: confirm a firmware on probation (keystore.h)
 bool        s_hmacErr = false;                 // the chip key did not answer (not: answered differently)
+int         s_blk = 5;                         // the key block the chip HMAC uses now (our record's, or the one just burned)
+int         s_burnt = -1;                      // a block burned by protect() since this start whose record was not written
+                                               // (a later step failed): the next try uses it again, never a new one
 
 // the chip's HMAC, tried 3 times: one glitch must not look like "another chip"
 bool chipHmac3(const void* m, size_t n, uint8_t out[32]) {
-  for (int i = 0; i < 3; i++) if (plat::chipHmac(m, n, out)) return true;
+  for (int i = 0; i < 3; i++) if (plat::chipHmac(s_blk, m, n, out)) return true;
   s_hmacErr = true; return false;
 }
 void restartNow() { if (s_beforeRestart) s_beforeRestart(); plat::restart(); }
@@ -186,7 +199,7 @@ bool rcKek(const Rec& r, const char d[RC_DIGITS], uint8_t out[32]) {
 uint32_t calibrate() {
   uint8_t x[32] = {1}, y[32];
   uint32_t n = 0, t0 = plat::ms(), el = 0;
-  while ((el = plat::ms() - t0) < 250) { for (int i = 0; i < 64; i++) { plat::chipHmac(x, 32, y); memcpy(x, y, 32); } n += 64; }
+  while ((el = plat::ms() - t0) < 250) { for (int i = 0; i < 64; i++) { plat::chipHmac(s_blk, x, 32, y); memcpy(x, y, 32); } n += 64; }
   uint64_t N = (uint64_t)n * CHAIN_MS / (el ? el : 1);
   if (N < 1000) N = 1000;
   if (N > 4000000) N = 4000000;
@@ -227,7 +240,8 @@ void begin() {
   failsFromBoot();
   if (s_rec.flags & F_CHIP) {
     uint8_t c[8]; s_hmacErr = false;
-    if (plat::chipState() != 1 || !chipChk(c) || !sec::ctEqual(c, s_rec.chipChk, 8)) {
+    s_blk = recBlk(s_rec);
+    if (s_blk < 0 || plat::keyState(s_blk) != 1 || !chipChk(c) || !sec::ctEqual(c, s_rec.chipChk, 8)) {
       zero(hand, 32);
       s_state = FOREIGN; s_why = s_hmacErr ? "the chip key did not answer" : "the keys belong to another chip"; return;
     }
@@ -259,7 +273,12 @@ bool locked() { return s_state == LOCKED || s_state == FOREIGN || s_state == BRO
 bool chipBound() { return s_have && (s_rec.flags & F_CHIP); }
 bool pinSet() { return s_have && (s_rec.flags & F_PIN); }
 bool duressSet() { return s_have && (s_rec.flags & F_DURESS); }
-int  chipKey() { return plat::chipState(); }
+// 1 = our record uses its own chip key; 0 = a free key block (binding possible); -1 = none.
+// A block that holds an HMAC key no record of ours uses is never trusted: it may be someone's known key (burned
+// before our first start); binding then burns a free block of its own.
+// only KEY5 and KEY4: KEY0..KEY3 stay free for flash encryption and Secure Boot digests
+int  freeBlock() { for (int b = 5; b >= 4; b--) if (plat::keyState(b) == 0) return b; return -1; }
+int  chipKey() { if (chipBound()) return 1; return (s_burnt >= 0 && plat::keyState(s_burnt) == 1) || freeBlock() >= 0 ? 0 : -1; }
 int  fails() { return s_have ? (int)s_rec.fails : 0; }
 const char* why() { return s_why; }
 uint32_t waitMs() {
@@ -275,24 +294,37 @@ int protect(bool bind, const char* pin, char* rcOut) {
   if (s_state != OPEN && s_state != PLAIN) return E_STATE;
   if (!sec::ready()) { s_why = "no device key"; return E_STATE; }
   const size_t pl = pin ? strlen(pin) : 0;
-  int cs = plat::chipState();
+  // our own chip key only: the one our record uses, else a free block burned here (never one found burned)
+  const bool again = !chipBound() && s_burnt >= 0 && plat::keyState(s_burnt) == 1;   // burned by us a moment ago
+  int blk = chipBound() ? recBlk(s_rec) : again ? s_burnt : freeBlock();
+  int cs = (chipBound() || again) ? (blk >= 0 && plat::keyState(blk) == 1 ? 1 : -1) : (blk >= 0 ? 0 : -1);
   const bool useChip = cs == 1 || (bind && cs == 0);
-  if (bind && cs == -1) { s_why = "the chip key block is not free"; return E_CHIP; }
+  if (bind && cs == -1) { s_why = "no free chip key block"; return E_CHIP; }
   if (!useChip && pl < (size_t)PASS_MIN_NOCHIP) { s_why = "without the chip key: a passphrase of 12+ characters"; return E_SHORT; }
+  if (useChip && (cs == 0 || again) && pl == 0) { s_why = "the chip key is written only with a PIN"; return E_SHORT; }   // never bound without one
   if (useChip && pl > 0 && pl < (size_t)PIN_MIN_CHIP) { s_why = "the PIN: 6 or more"; return E_SHORT; }
   if (pl && pinLooksLikeCode(pin)) { s_why = "24 digits look like the recovery code"; return E_CODE; }
+  // Argon2's memory is checked BEFORE anything irreversible (the chip key burn): without it nothing is written.
+  // The size is the board's (never quietly less); the record keeps it, unlocking uses it.
+  const uint32_t kib = ARGON_KIB;
+  { void* t = plat::bigAlloc((size_t)kib * 1024);
+    if (!t) { s_why = "no memory for the key check"; return E_MEM; }
+    plat::bigFree(t); }
   if (useChip && cs == 0) {
     uint8_t k[32]; plat::trueRandom(k, 32);
-    bool ok = plat::chipBurn(k);
+    bool ok = plat::chipBurn(blk, k);
     zero(k, 32);
-    if (!ok || plat::chipState() != 1) { s_why = "burning the chip key failed"; return E_BURN; }
+    if (ok && plat::keyState(blk) == 1) s_burnt = blk;   // ours from now on (until a record names it)
+    if (!ok || plat::keyState(blk) != 1) { s_why = "burning the chip key failed"; return E_BURN; }
   }
+  if (useChip) s_blk = blk;
   uint8_t mk[32]; sec::masterKey(mk);
   Rec r; memset(&r, 0, sizeof(r));
   memcpy(r.magic, MAGIC, 8); r.ver = 1;
   r.flags = (useChip ? F_CHIP : 0) | F_RC | (pl ? F_PIN : 0);
+  if (useChip) setBlk(r, blk);
   plat::trueRandom(r.salt, 16);
-  r.argonKiB = ARGON_KIB; r.argonT = useChip ? T_CHIP : T_NOCHIP;
+  r.argonKiB = kib; r.argonT = useChip ? T_CHIP : T_NOCHIP;
   r.chainN = useChip ? calibrate() : 0;
   if (useChip && !chipChk(r.chipChk)) { zero(mk, 32); s_why = "chip key failed"; return E_CHIP; }
   mkChk(mk, r.mkChk);
@@ -314,7 +346,7 @@ int protect(bool bind, const char* pin, char* rcOut) {
   if (!writeRec(r)) { zero(rc, sizeof(rc)); s_why = "writing the key record failed"; return E_WRITE; }
   zero(&r, sizeof(r));
   if (wasPlain) sec::eraseLegacy();          // the plain copy is gone only after the wrapped one checks out
-  s_state = OPEN;
+  s_state = OPEN; s_burnt = -1;              // the record names its block now
   if (rcOut) memcpy(rcOut, rc, RC_DIGITS + 1);
   zero(rc, sizeof(rc));
   return OK;
@@ -401,7 +433,7 @@ void wipe() {
 
 #ifdef KS_HOST
 void testArgon(uint32_t kib, uint32_t tChip, uint32_t tNoChip, uint32_t chainMs) { ARGON_KIB = kib; T_CHIP = tChip; T_NOCHIP = tNoChip; CHAIN_MS = chainMs; }
-void testReset() { zero(&s_rec, sizeof(s_rec)); s_have = false; s_state = PLAIN; s_why = ""; s_lastFail = 0; s_hmacErr = false; }
+void testReset() { zero(&s_rec, sizeof(s_rec)); s_have = false; s_state = PLAIN; s_why = ""; s_lastFail = 0; s_hmacErr = false; s_burnt = -1; s_blk = 5; }
 #endif
 
 // ================================================================ device platform
@@ -415,15 +447,19 @@ static const esp_partition_t* part() {
 bool readAt(uint32_t off, void* b, size_t n) { return part() && esp_partition_read(part(), off, b, n) == ESP_OK; }
 bool eraseSector(uint32_t off) { return part() && esp_partition_erase_range(part(), off, 4096) == ESP_OK; }
 bool writeSector(uint32_t off, const void* b, size_t n) { return eraseSector(off) && esp_partition_write(part(), off, b, n) == ESP_OK; }
-int chipState() {
-  if (esp_efuse_get_key_purpose(EFUSE_BLK_KEY5) == ESP_EFUSE_KEY_PURPOSE_HMAC_UP) return 1;
-  return esp_efuse_key_block_unused(EFUSE_BLK_KEY5) ? 0 : -1;
+static esp_efuse_block_t keyBlk(int b) { return (esp_efuse_block_t)(EFUSE_BLK_KEY0 + b); }
+int keyState(int b) {
+  if (b < 0 || b > 5) return -1;
+  const esp_efuse_block_t k = keyBlk(b);
+  if (esp_efuse_get_key_purpose(k) == ESP_EFUSE_KEY_PURPOSE_HMAC_UP) return esp_efuse_get_key_dis_read(k) ? 1 : -1;   // readable: not a secret
+  return esp_efuse_key_block_unused(k) ? 0 : -1;
 }
-bool chipBurn(const uint8_t k[32]) { return esp_efuse_write_key(EFUSE_BLK_KEY5, ESP_EFUSE_KEY_PURPOSE_HMAC_UP, k, 32) == ESP_OK; }
-bool chipHmac(const void* m, size_t n, uint8_t out[32]) { return esp_hmac_calculate(HMAC_KEY5, m, n, out) == ESP_OK; }
+bool chipBurn(int b, const uint8_t k[32]) { return b >= 0 && b <= 5 && esp_efuse_write_key(keyBlk(b), ESP_EFUSE_KEY_PURPOSE_HMAC_UP, k, 32) == ESP_OK; }   // (read-protects it)
+bool chipHmac(int b, const void* m, size_t n, uint8_t out[32]) { return b >= 0 && b <= 5 && esp_hmac_calculate((hmac_key_id_t)(HMAC_KEY0 + b), m, n, out) == ESP_OK; }
 // the hardware RNG is only pseudo-random until the RF subsystem runs (ESP-IDF "Random Number Generation")
 void trueRandom(void* p, size_t n) {
-  const bool rf = WiFi.getMode() != WIFI_OFF;
+  // Wi-Fi or Bluetooth running = the RF already feeds the RNG (Heltec: Bluetooth is on, Wi-Fi must stay off next to it)
+  const bool rf = WiFi.getMode() != WIFI_OFF || esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_ENABLED;
   if (!rf) { WiFi.mode(WIFI_STA); delay(100); }
   esp_fill_random(p, n);
   if (!rf) WiFi.mode(WIFI_OFF);

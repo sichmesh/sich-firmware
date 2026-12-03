@@ -68,12 +68,12 @@ void compose() {
     txt(lit ? L("TURN OFF", "ВИМКНУТИ") : L("TURN ON", "УВІМКНУТИ"), 101, 66, fM, f ? AC : FG, 0);
   }
   char s[64];
-  if (st == webctl::FAILED) snprintf(s, sizeof(s), "%s", webctl::s_why);
-  else if (on) snprintf(s, sizeof(s), "%d %s \xC2\xB7 %d %s", wifinet::apClients(), L("joined", "підключено"), websrv::clients(), L("open", "відкрито"));
-  // a phone joining the hotspot: its last step (DNS name, probe page, ...) for 15 s, live (captlog.h)
   bool step = false;
-  if (on && wifinet::apActive()) {
-    int n = captlog::count(); captlog::Entry e;
+  if (st == webctl::FAILED) snprintf(s, sizeof(s), "%s", webctl::s_why[0] ? webctl::s_why : webctl::stateText());   // why it failed
+  else if (on) {
+    snprintf(s, sizeof(s), "%d %s \xC2\xB7 %d %s", wifinet::apClients(), L("joined", "підключено"), websrv::clients(), L("open", "відкрито"));
+    // a phone joining the hotspot: its last step (DNS name, probe page, ...) for 15 s, live (captlog.h)
+    int n = wifinet::apActive() ? captlog::count() : 0; captlog::Entry e;
     if (n && captlog::get(n - 1, e) && millis() - e.ms < 15000) { captlog::shortLine(e, s, sizeof(s)); step = true; }
   }
   else if (st == webctl::OFF) snprintf(s, sizeof(s), "%s", L("phone / PC browser control", "керування з браузера"));
@@ -230,7 +230,7 @@ void drawBt() {
   canvas.setFont(&fontClock); canvas.setTextDatum(textdatum_t::baseline_center); canvas.setTextColor(AC);
   canvas.drawString(a, W / 2 - 64, 146); canvas.drawString(b, W / 2 + 64, 146);
   txt(L("not you? hide it, turn Bluetooth off", "не ви? сховайте й вимкніть Bluetooth"), W / 2, 172, fS, FG, 0);
-  txt(L("SICH Mesh app \xC2\xB7 SETTINGS > BLUETOOTH", "застосунок SICH Mesh \xC2\xB7 НАЛАШТ. > BLUETOOTH"), W / 2, 192, fS, DIM, 0);
+  txt(L("SICH Mesh app \xC2\xB7 SETTINGS > LINK > BLUETOOTH", "застосунок \xC2\xB7 НАЛАШТ. > ЗВ'ЯЗОК > BLUETOOTH"), W / 2, 192, fS, DIM, 0);
 }
 void draw() {
   if (!on() || shade::isSos() || shade::isEw()) return;          // an SOS / EW alert comes first

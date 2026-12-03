@@ -221,7 +221,7 @@ void say(const char* m) { snprintf(s_msg, sizeof(s_msg), "%s", m); s_msgT = mill
 void leave() { if (ew::wf868Active()) ew::wfOpen868(false); }
 void open() { s_tab = 0; s_focus = 0; }
 bool doReport() {
-  if (ew::report()) { buzzer::tx(); say(L("REPORT sent to # ALL", "REPORT надіслано в # ALL")); return true; }
+  if (ew::report()) { buzzer::tx(); say(L("REPORT sent to the network", "REPORT надіслано в мережу")); return true; }
   buzzer::error(); say(L("LoRa is off", "LoRa вимкнено")); return false;
 }
 void setTab(int t) { if (t == s_tab) return; if (s_tab == 1) leave(); s_tab = t; }

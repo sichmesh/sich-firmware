@@ -6,8 +6,10 @@
 #include <ESPmDNS.h>
 #include "seccore.h"
 #include "captlog.h"
+#include "lora_mesh.h"
 #include <Preferences.h>
 #include <esp_netif.h>
+#include <esp_heap_caps.h>
 
 namespace {
 
@@ -102,9 +104,17 @@ void saveCreds() {
 
 // the device's one name everywhere - screen, LoRa, Wi-Fi point, Bluetooth: SICH-XXXX, the last 4 hex digits of the
 // Mesh ID (the node id is the bottom 4 bytes of the MAC, so this is the same as os::sn() and mesh::ownName())
+// the 4 hex digits in the device's names (Wi-Fi hotspot, Bluetooth, mDNS): those of the node name on the screen
+// ("SICH-6BF3": the low half of the node id). Before the identity is open (a LOCKED boot): the chip's own last
+// two MAC bytes. (Not the first two: those are Espressif's vendor code, the same on many boards.)
 String devSuffix() {
-  uint64_t mac = ESP.getEfuseMac();
-  char b[5]; snprintf(b, sizeof(b), "%04X", (unsigned)(mac & 0xFFFF));
+  char b[5];
+  uint32_t id = mesh::nodeId();
+  if (id) snprintf(b, sizeof(b), "%04X", (unsigned)(id & 0xFFFF));
+  else {
+    uint64_t mac = ESP.getEfuseMac();                 // byte 0 of the MAC is the lowest byte here
+    snprintf(b, sizeof(b), "%02X%02X", (unsigned)((mac >> 32) & 0xFF), (unsigned)((mac >> 40) & 0xFF));
+  }
   return String(b);
 }
 
@@ -199,16 +209,27 @@ void forget() {
 // Phones find the panel through their "is there internet?" probe: every name resolves to us (DNS below),
 // the probe page answers 302 -> http://<ip>/ and the phone opens its sign-in window with the panel.
 // (The DHCP captive-portal option is not used: Android and iOS accept it only with an https address.)
+char s_apErr[64] = "";
+// the failed step with the internal RAM then: shown on the device screen (no serial cable while it runs on its battery)
+static bool apFail(const char* step) {
+  snprintf(s_apErr, sizeof(s_apErr), "%s \xC2\xB7 RAM %uK/%uK", step, (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+           (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
+  Serial.printf("WIFI: hotspot did not start: %s\n", s_apErr);
+  return false;
+}
+const char* apError() { return s_apErr; }
+
 bool apStart() {
   if (s_ap) return true;
+  s_apErr[0] = 0;
   loadApPass();
   s_apSsid = "SICH-" + devSuffix();
-  if (!WiFi.mode(s_enabled ? WIFI_AP_STA : WIFI_AP)) return false;
+  if (!WiFi.mode(s_enabled ? WIFI_AP_STA : WIFI_AP)) return apFail("Wi-Fi mode");
   WiFi.setSleep(false);
   // WPA2 only. The WPA2/WPA3 mix made phones (Samsung first) try WPA3-SAE: on the S3 that handshake is slow
   // math in the Wi-Fi task and times out while the device is busy -> "wrong password" with the right one.
   // The panel itself still asks for its own login password.
-  if (!WiFi.softAP(s_apSsid.c_str(), s_apPass, 6, 0, 4, false, WIFI_AUTH_WPA2_PSK)) { WiFi.mode(s_enabled ? WIFI_STA : WIFI_OFF); return false; }
+  if (!WiFi.softAP(s_apSsid.c_str(), s_apPass, 6, 0, 4, false, WIFI_AUTH_WPA2_PSK)) { WiFi.mode(s_enabled ? WIFI_STA : WIFI_OFF); return apFail("softAP"); }
   delay(100);
   // the DHCP answer must name US as the DNS server: without it the phone has no DNS on this network, its
   // "is there internet?" probe cannot even resolve, it shows "no internet" and never opens the panel

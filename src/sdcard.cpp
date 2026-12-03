@@ -3,13 +3,14 @@
 //
 //  The whole firmware keeps its files under /sdcard (chat history, tracks,
 //  maps, the web panel). On S3 that path is one of two things:
-//   • a microSD module, if one is wired (SPI on the LoRa bus 5/6/7, CS on
-//     GPIO0) — found at boot;
+//   • a microSD module, if one is wired (S3: SPI on the LoRa bus 5/6/7, CS on
+//     GPIO0; Heltec V4: its own bus, CS 48 / MOSI 47 / SCK 33 / MISO 34) — found at boot;
 //   • otherwise the "ffat" partition of the internal flash (about 6 MB),
 //     FAT with wear levelling, created on the first start.
 //  The rest of the code does not care which one it is.
 // ============================================================
 #include <Arduino.h>
+#include <SPI.h>
 #include <SD.h>
 #include <FFat.h>
 #include <ff.h>
@@ -31,12 +32,25 @@ struct SdAccess : fs::SDFS {
   static uint8_t fs::SDFS::* member() { return &SdAccess::_pdrv; }
 };
 
+#ifdef SICH_HELTEC_V4
+SPIClass sdSPI(FSPI);                 // SPI2: the radio has SPI3 (HSPI) to itself
+bool     s_sdBus = false;
+#endif
+
 bool mountSd() {
   if (pin::SD_CS < 0) return false;
   pinMode(pin::SD_CS, OUTPUT); digitalWrite(pin::SD_CS, HIGH);
+#ifdef SICH_HELTEC_V4
+  if (!s_sdBus) { sdSPI.begin(pin::SD_SCK, pin::SD_MISO, pin::SD_MOSI, -1); s_sdBus = true; }
+  // its own bus and wires a few cm long: 20 MHz, and 4 MHz when a module does not take that
+  bool ok = SD.begin(pin::SD_CS, sdSPI, 20000000, MOUNT, 8, false) && SD.cardType() != CARD_NONE;
+  if (!ok) { SD.end(); ok = SD.begin(pin::SD_CS, sdSPI, 4000000, MOUNT, 8, false) && SD.cardType() != CARD_NONE; }
+  if (!ok) { SD.end(); digitalWrite(pin::SD_CS, HIGH); return false; }      // no card: CS stays high (deselected)
+#else
   // 20 MHz on the bus the radios share; SPIClass transactions keep them apart
   bool ok = SD.begin(pin::SD_CS, mesh::spiBus(), 20000000, MOUNT, 8, false) && SD.cardType() != CARD_NONE;
   if (!ok) { SD.end(); pinMode(pin::SD_CS, INPUT_PULLUP); return false; }   // no card: GPIO0 back to a plain input (BOOT button)
+#endif
   s_kind = K_SD;
   return true;
 }

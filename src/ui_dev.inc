@@ -149,17 +149,7 @@ int  s_detail = -1;                                          // index into s_sho
 uint32_t s_seenTotal = 0;
 constexpr int Y0 = 90;
 
-const char* typeOf(const mesh::SniffPkt& k) {
-  if (!k.crcOk) return "CRC";
-  if (!k.hdr) return "FOREIGN";
-  if (k.type < 0) return "ENC";
-  switch (k.type) {
-    case mesh::T_TEXT: return "TEXT"; case mesh::T_POS: return "POS"; case mesh::T_NODE: return "INFO"; case mesh::T_ACK: return "ACK";
-    case mesh::T_TELE: return "TELE"; case mesh::T_TRACE: return "TRACE";
-    case mesh::T_APP: return k.voice ? "VOICE" : "SICH";
-  }
-  static char b[8]; snprintf(b, sizeof(b), "T%d", k.type); return b;
-}
+#include "sniftype.inc"
 bool pass(const mesh::SniffPkt& k) {
   uint32_t me = mesh::nodeId();
   switch (s_filt) {

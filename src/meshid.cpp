@@ -11,6 +11,7 @@
 #ifndef MID_HOST
 #include <Arduino.h>
 #include <Preferences.h>
+#include <esp_bt.h>
 #include <WiFi.h>
 #include <time.h>
 #include "esp_partition.h"
@@ -340,12 +341,13 @@ void poolDraw(uint8_t out[32]) {
   sec::hmac256(st, 64, "SICH pool next", 14, h); memcpy(s_p.pool, h, 32);
   zero(st, 64); zero(h, 32);
 }
+bool s_preGone = false;          // a prekey our last NODE may have named was dropped (2+ epochs on): a NODE is due now
 void newPrekey(uint32_t e) {
   int k = !s_p.preOk[0] ? 0 : (!s_p.preOk[1] ? 1 : (s_p.preE[0] <= s_p.preE[1] ? 0 : 1));   // replace an empty / the older one
   poolDraw(s_p.preSk[k]); s_p.preE[k] = e; s_p.preOk[k] = 1;
   v2::xPub(s_p.preSk[k], s_prePub);
   int o = k ^ 1;                                                   // older than the last epoch: gone (forward secrecy)
-  if (s_p.preOk[o] && s_p.preE[o] + 1 < e) { zero(s_p.preSk[o], 32); s_p.preE[o] = 0; s_p.preOk[o] = 0; }
+  if (s_p.preOk[o] && s_p.preE[o] + 1 < e) { zero(s_p.preSk[o], 32); s_p.preE[o] = 0; s_p.preOk[o] = 0; s_preGone = true; }
 }
 void advanceTo(uint32_t e) {
   if (e <= s_p.epoch) return;
@@ -380,12 +382,22 @@ bool established(const Peer& p) {
 // our epoch moves on (spec 9), as far as the strongest of these allows (a device powered on a few hours
 // a day catches up instead of falling behind for good):
 //  (a) the uptime floor: no clock credit in it, so it is never past the real time - straight there;
-//  (c) two or more certified members known for a day spoke, and ALL certified members known for 6 h+ that spoke are
-//      ahead: up to the lowest of them (the lowest statement decides: made-up members cannot push us past an honest
-//      one). Keys with no certificate never push, they can only hold back in (b);
+//  (c) a certified member known for a day spoke, and ALL certified members known for 6 h+ that spoke are ahead: up
+//      to the lowest of them (the lowest statement decides: made-up members cannot push us past an honest one). With
+//      two or more known for a day: as far as they say (30 a step); with one (a network of two): 7 epochs at most and
+//      once in 20 h (one stolen device cannot run us far ahead). A member named in a REKEY that waits for its wrap
+//      has no say. Keys with no certificate never push, they can only hold back in (b);
 //  (b) the clock floor: no further than the median of the certified members that spoke (half are at or past it), or,
 //      with none, of the uncertified ones (they can only hold back); with nobody at all, one step per 20 h powered on
 //      (a GPS spoofer cannot run a lone device ahead).
+uint32_t s_oneJumpMs = 0;          // the last (c) step that one member alone made (RAM)
+bool rekeyNames(const uint8_t sid[v2::SID]) {      // named (excluded) by the REKEY that waits for our wrap
+  if (!s_rkp.on || s_rkp.n <= v2::REKEY_MIN) return false;
+  const int k = s_rkp.body[38];
+  for (int i = 0; i < k && v2::REKEY_MIN + (i + 1) * v2::SID <= s_rkp.n; i++)
+    if (!memcmp(s_rkp.body + v2::REKEY_MIN + i * v2::SID, sid, v2::SID)) return true;
+  return false;
+}
 void epochStep() {
   if (s_state != S_READY) return;
   const uint32_t now = plat::ms();
@@ -393,7 +405,7 @@ void epochStep() {
   for (const Claim& c : s_claims) {
     if (!c.used || now - c.ms > CLAIM_MS) continue;
     const Peer* p = peerBySid(c.sid, false);
-    if (!p || !aged(*p)) continue;
+    if (!p || !aged(*p) || rekeyNames(c.sid)) continue;
     if (p->role >= ROLE_MEMBER) { mem[n++] = c.e; if (established(*p)) nEst++; }   // certified (spec 10.2)
     else prov[np++] = c.e;
   }
@@ -402,6 +414,11 @@ void epochStep() {
   uint32_t to = s_p.epoch;
   const uint32_t eu = v2::epochOf(s_floorU); if (eu > to) to = eu;                                // (a)
   if (n > 0 && nEst >= 2 && mem[0] > to) to = mem[0];                                            // (c)
+  else if (n > 0 && nEst == 1 && mem[0] > to && (!s_oneJumpMs || now - s_oneJumpMs >= STEP_S * 1000UL)) {   // (c), one member
+    const uint32_t lim = s_p.epoch + 7;
+    const uint32_t t1 = mem[0] < lim ? mem[0] : lim;
+    if (t1 > to) { to = t1; s_oneJumpMs = now ? now : 1; }
+  }
   uint32_t ef = v2::epochOf(s_floor);                                                             // (b)
   if (ef > s_p.epoch) {
     if (n > 0) { if (mem[n / 2] < ef) ef = mem[n / 2]; }
@@ -760,7 +777,7 @@ uint32_t txEpoch() {
     if (!c.used || now - c.ms > CLAIM_MS) continue;
     k++; any = c.e;
     const Peer* p = peerBySid(c.sid, false);
-    if (!p || !aged(*p)) continue;
+    if (!p || !aged(*p) || rekeyNames(c.sid)) continue;
     if (p->role >= ROLE_MEMBER) { ka++; if (c.e < lo) lo = c.e; }
     else { kp++; if (c.e < loAny) loAny = c.e; }
   }
@@ -986,6 +1003,7 @@ void moveTo(uint16_t gen, uint32_t e, const uint8_t eNew[32], const uint8_t* bod
 }
 }  // namespace
 bool excluded(const uint8_t sid[v2::SID]) { Lock g; return isOut(sid); }
+bool takePreGone() { Lock g; const bool r = s_preGone; s_preGone = false; return r; }
 bool outMe() { return s_outMe; }
 bool rekeyNow(const uint8_t (*sids)[v2::SID], int n) {
   Lock g;
@@ -1239,6 +1257,7 @@ void refresh(Peer* p, const uint8_t x[32], const uint8_t pre[32], uint32_t preEp
   Lock g;
   if (!p) return;
   memcpy(p->x, x, 32); memcpy(p->pre, pre, 32); p->preEpoch = preEpoch; p->preOk = true;   // (checked by x25519() when used)
+  p->preMs = plat::ms();
 }
 Heard heard(Peer* p, uint32_t ctr, uint32_t epoch, uint8_t flags, const uint8_t h32[32], const uint8_t* sig) {
   Lock g;
@@ -1296,7 +1315,8 @@ bool readAt(uint32_t off, void* b, size_t n) { return part() && esp_partition_re
 bool writeAt(uint32_t off, const void* b, size_t n) { return part() && esp_partition_write(part(), off, b, n) == ESP_OK; }
 bool eraseSector(uint32_t off) { return part() && esp_partition_erase_range(part(), off, 4096) == ESP_OK; }
 void trueRandom(void* p, size_t n) {                // the hardware RNG is only pseudo-random until the RF subsystem runs
-  const bool rf = WiFi.getMode() != WIFI_OFF;
+  // Wi-Fi or Bluetooth running = the RF already feeds the RNG (Heltec: Bluetooth is on, Wi-Fi must stay off next to it)
+  const bool rf = WiFi.getMode() != WIFI_OFF || esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_ENABLED;
   if (!rf) { WiFi.mode(WIFI_STA); delay(100); }
   esp_fill_random(p, n);
   if (!rf) WiFi.mode(WIFI_OFF);

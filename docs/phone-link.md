@@ -4,7 +4,7 @@ How the **SICH Mesh** app on a phone talks to a SICH device over Bluetooth LE. O
 everything the app does with the device:
 
 - the device's **API**: the same operations the web panel uses (`src/web_api.inc`: `status`,
-  `chats`, `chat.send`, `nodes`, `orlyk`, `orlyk.send`, `net`, `net.invite`, `net.join`, `net.cancel`,
+  `chats`, `chat.send`, `chat.delete`, `nodes`, `orlyk`, `orlyk.send`, `net`, `net.invite`, `net.join`, `net.cancel`,
   `net.certify`, `net.exclude`, …), with the same JSON answers;
 - **events**: the device tells the app when something changed (the same `status` the web panel gets
   over its WebSocket);
@@ -16,19 +16,30 @@ internet; for ORLYK it sees only sealed frames of a fixed size, exactly what the
 
 ## 1. When Bluetooth is on
 
-- Off after flashing. The user turns it on in SETTINGS > BLUETOOTH (or from the app's first-use help).
-- On = the device advertises and accepts a connection. With no phone connected for **10 minutes**
-  it turns itself off again (the radio is quiet, nothing to find). A paired phone that connects
-  keeps it on; the user can turn it off at any time.
-- Advertised name: the device name (`SICH-XXXX`), so the user picks the right one from a list.
-- At most 3 phones are remembered (the Bluetooth stack's bond table). SETTINGS > BLUETOOTH > FORGET PHONES
+- Off after flashing. The user turns it on in SETTINGS > LINK > BLUETOOTH (or from the app's first-use help).
+- On = the device advertises and accepts a connection. While **no phone is paired yet**, 10 minutes
+  without a connection turn it off again (the radio is quiet, nothing to find). Once a phone is paired
+  it stays on and keeps advertising after a disconnect (the phone's screen off, out of range), however
+  long, so the phone comes back by itself; the user can turn it off at any time.
+- Advertised name: `SICH-XXXX`, the same 4 hex digits as the node name on the screen (the low half of the
+  node id; on a LOCKED boot, before the identity opens: the chip's last two MAC bytes), so the user picks the
+  right one from a list. The Wi-Fi hotspot and the mDNS name use the same digits.
+- A failed or cancelled pairing (a wrong code, the phone's old keys for this device) drops the link at once.
+- At most 3 phones are remembered (the Bluetooth stack's bond table). SETTINGS > LINK > BLUETOOTH > FORGET PHONES
   removes them all.
 
 ## 2. Pairing and security
 
 - LE Secure Connections, **passkey shown on the device**: the device shows 6 digits, the phone
   asks for them. This proves the phone is talking to *this* device (no one in the middle).
-- Bonded: the next connections are encrypted without asking again.
+- **The app pairs first, then connects** (`createBond`, then GATT): the two never overlap. The device never
+  starts pairing by itself; a phone it is bonded with is asked for encryption with the stored keys as soon as
+  it connects (no code, nothing on the phone's screen).
+- Bonded: the next connections are encrypted without asking again. After a lost link the app hands the waiting
+  to Android (`autoConnect`): it connects as soon as the device shows up. It never starts a pairing by itself
+  on the way back; a phone the device no longer knows (FORGET PHONES) drops its own pairing and pairs anew,
+  once, then waits for PAIR AGAIN.
+- Only one phone at a time: another phone finds the device again as soon as the first one disconnects.
 - Both characteristics need an **encrypted, authenticated** link: nothing is read or written before
   the pairing. A phone that is not paired gets "insufficient authentication" and Android opens its
   pairing dialog by itself.

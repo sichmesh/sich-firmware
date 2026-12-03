@@ -114,6 +114,11 @@ static void child(int in, int out, int nodeIx) {
     } else if (!strncmp(line, "EP", 2) && line[2] == 0) { r = std::to_string(mid::epoch());   // our epoch
     } else if (!strncmp(line, "OWNNET", 6)) { r = mid::createNetwork("Own") ? "OK" : "FAIL";
     } else if (!strncmp(line, "NODE", 4)) { r = sendNode(false) ? "OK" : "FAIL";
+    } else if (!strncmp(line, "PREAGE ", 7)) {            // PREAGE <id> <epochs back> <hours ago>: the peer's prekey made that old -> preFresh
+      unsigned id, back, hrs; sscanf(line + 7, "%u %u %u", &id, &back, &hrs);
+      mid::Peer* q = mid::peerById(id);
+      if (!q) r = "NOPEER";
+      else { q->preEpoch = mid::epoch() - back; q->preMs = g_simMs - hrs * 3600000u; r = preFresh(q) ? "1" : "0"; }
     } else if (!strncmp(line, "TEXT ", 5)) {
       unsigned to, id; char t[400]; sscanf(line + 5, "%u %u %399[^\n]", &to, &id, t);
       g_lastId = id;
@@ -283,6 +288,15 @@ int main() {
   { std::string c0 = cmd(0, "CTR"); std::string big(200, 'x'); CHECK(cmd(0, "TEXT 4294967295 109 " + big) == "FAIL"); CHECK(cmd(0, "CTR") == c0); }
   // a direct text to a node nobody knows: not sent
   CHECK(cmd(0, "TEXT 12345 110 hi") == "FAIL");
+  // the receiver's prekey (spec 7): of our epoch or the one before; older only from a NODE of the last 12 h (a receiver
+  // whose clock is days behind: that is its own epoch), at most 30 back; else none (its NODE is asked for, no DM)
+  CHECK(cmd(0, "PREAGE " + std::to_string(idB) + " 1 20") == "1");
+  CHECK(cmd(0, "PREAGE " + std::to_string(idB) + " 2 1") == "1");
+  CHECK(cmd(0, "PREAGE " + std::to_string(idB) + " 2 13") == "0");
+  CHECK(cmd(0, "PREAGE " + std::to_string(idB) + " 30 0") == "1");
+  CHECK(cmd(0, "PREAGE " + std::to_string(idB) + " 31 0") == "0");
+  CHECK(cmd(0, "TEXT " + std::to_string(idB) + " 112 hi") == "FAIL");    // (31 back: not sealed)
+  cmd(2, "NODE"); pumpAll();                                                // its NODE again: the real prekey back
 
   // ---- replays: old frames to B now, and after B restarts (its peers and windows are kept)
   { std::vector<std::string> old(g_txBy[0].begin(), g_txBy[0].begin() + 4); for (auto& h : old) rawTo(2, h); }

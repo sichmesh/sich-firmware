@@ -159,6 +159,17 @@ void fit(char* s, int maxW, const lgfx::IFont* f) {
   }
 }
 
+// copy into d (n bytes) without cutting a UTF-8 character in half
+void copyCut(char* d, int n, const char* s) {
+  int k = 0;
+  while (s[k] && k < n - 1) {
+    uint8_t c = (uint8_t)s[k]; int len = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
+    if (k + len > n - 1) break;
+    k += len;
+  }
+  memcpy(d, s, k); d[k] = 0;
+}
+
 // ---------------------------------------------------------------- shapes
 // panel with the top-left and bottom-right corners cut (the prototype's cc())
 void ccFill(int x, int y, int w, int h, int k, uint16_t c) {
@@ -249,11 +260,18 @@ bool now(struct tm& t) {
 void hdr(bool clock = true) {
   canvas.fillRect(0, 0, W, HDR_H, PN);
   char b[24];
-  if (mesh::region() == mesh::REG_FREE) snprintf(b, sizeof(b), "\xE2\x97\xA4 FREE-%s", sn());   // always shown
-  else if (dev::unlocked()) snprintf(b, sizeof(b), "\xE2\x97\xA4 DEV-%s", sn());
-  else snprintf(b, sizeof(b), "\xE2\x97\xA4 SICH-%s", sn());
+  snprintf(b, sizeof(b), "\xE2\x97\xA4 SICH-%s", sn());              // the node's name (its Bluetooth / Wi-Fi name too), always
   txt(b, 5, 15, fS, AC);
   if (clock) { char hm[6]; gps::localHHMM(hm); txt(hm, 140, 16, fM, AC, 0); }
+  if (dev::unlocked()) {                                                // developer mode on: a tag between the name and the clock
+    canvas.setFont(fS); const int lw = strW(b);
+    canvas.setFont(fM); const int cl = clock ? 140 - canvas.textWidth("00:00") / 2 - 4 : 160;
+    canvas.setFont(fS);
+    const char* t = "DEV MODE"; int tw = strW(t);
+    const int x0 = 5 + lw + 5;
+    if (x0 + tw + 6 > cl) { t = "DEV"; tw = strW(t); }
+    if (x0 + tw + 6 <= cl) { canvas.fillRect(x0, 3, tw + 6, 14, AC); txt(t, x0 + 3, 14, fS, BG); }
+  }
   { int es = ew::overall();                                                       // EW: jamming / suspicious noise
     if (es == ew::JAM) { canvas.fillRect(166, 3, 24, 14, AC); txt("EW", 178, 14, fS, BG, 0); }
     else if (es == ew::SUSPECT) { canvas.drawRect(166, 3, 24, 14, AC); txt("EW", 178, 14, fS, AC, 0); } }
@@ -265,6 +283,7 @@ void hdr(bool clock = true) {
   NV fr;
   uint32_t tl = radiotrial::leftMs();
   if (tl) snprintf(l, sizeof(l), "TRY %us", (unsigned)((tl + 999) / 1000));       // web panel: keep or the old settings come back
+  else if (scan::on(scan::B868)) snprintf(l, sizeof(l), "LoRa SCAN");                 // the scanner holds 868: no mesh
   else if (!mesh::radioOk()) snprintf(l, sizeof(l), "LoRa OFF");
   else if (freshest(fr) && fr.age < 10UL * 60 * 1000) snprintf(l, sizeof(l), "LoRa %d", fr.rssi);
   else snprintf(l, sizeof(l), "LoRa ON");
@@ -333,7 +352,7 @@ void corners(int x0, int y0, int x1, int y1) {
 void frame() {
   canvas.fillScreen(BG);
   canvas.fillRect(0, 0, W, HDR_H, PN);
-  txt("SICH OS v0.1", 5, 15, fS, AC);
+  txt("SICH MESH " FW_VERSION, 5, 15, fS, AC);
   char b[16]; snprintf(b, sizeof(b), "S/N %s", sn());
   txt(b, 315, 15, fS, FG, 1);
   hazard(HDR_H, 3);
@@ -440,13 +459,16 @@ inline const char* title() { return L("ORLYK", "ОРЛИК"); }
 }
 namespace menu {
 int mSel = 0, mOff = 0;
-enum { M_CHAT, M_NET, M_MAP, M_NAV, M_NODES, M_SOS, M_EW, M_LORA, M_SETTINGS, M_DEV };
-int N = 9;                                   // 10 with DEVELOPER (unlocked)
+// OURS: chat, ORLYK, nodes, map, navigation, SOS. THE AIR (any network, not only ours): the LoRa
+// scanner, the radar, EW. Then SETTINGS (and DEVELOPER when unlocked).
+enum { M_CHAT, M_NET, M_NODES, M_MAP, M_NAV, M_SOS, M_SCAN, M_RADAR, M_EW, M_SETTINGS, M_DEV };
+int N = 10;                                  // 11 with DEVELOPER (unlocked)
 constexpr int VIS = 5, Y0 = 26, STEP = 39, CW = 202, RX = 266, RY = 78, RR = 44;
-void syncN() { N = dev::unlocked() ? 10 : 9; }
+void syncN() { N = dev::unlocked() ? 11 : 10; }
+bool isAir(int i) { return i == M_SCAN || i == M_RADAR || i == M_EW; }
 const char* name(int i) {
-  static const char* EN[10] = {"CHAT", "", "MAP", "NAVIGATION", "NODES", "SOS", "EW", "LORA", "SETTINGS", "DEVELOPER"};
-  static const char* UA[10] = {"ЧАТ", "", "КАРТА", "НАВІГАЦІЯ", "ВУЗЛИ", "SOS", "РЕБ", "LORA", "НАЛАШТУВАННЯ", "DEVELOPER"};
+  static const char* EN[11] = {"CHAT", "", "NODES", "MAP", "NAVIGATION", "SOS", "LORA SCANNER", "RADAR", "EW", "SETTINGS", "DEVELOPER"};
+  static const char* UA[11] = {"ЧАТ", "", "ВУЗЛИ", "КАРТА", "НАВІГАЦІЯ", "SOS", "СКАНЕР LORA", "РАДАР", "РЕБ", "НАЛАШТУВАННЯ", "DEVELOPER"};
   if (i == M_NET) return net::title();
   return g_ua ? UA[i] : EN[i];
 }
@@ -455,14 +477,18 @@ void info(int i, char* sub, char* right) {
     case M_NAV: {
       float h = compass::available() ? compass::heading() : -1;
       if (h >= 0 && gps::hasFix()) snprintf(sub, 96, "%s %03d\xC2\xB0 \xC2\xB7 GPS %d %s", L("compass", "компас"), (int)lroundf(h) % 360, gps::sats(), L("sats", "суп."));
-      else if (h >= 0) snprintf(sub, 96, "%s %03d\xC2\xB0 \xC2\xB7 %s", L("compass", "компас"), (int)lroundf(h) % 360, L("location \xC2\xB7 radar", "локація \xC2\xB7 радар"));
-      else snprintf(sub, 96, "%s", L("compass \xC2\xB7 location \xC2\xB7 radar", "компас \xC2\xB7 локація \xC2\xB7 радар"));
+      else if (h >= 0) snprintf(sub, 96, "%s %03d\xC2\xB0 \xC2\xB7 %s", L("compass", "компас"), (int)lroundf(h) % 360, L("location", "локація"));
+      else snprintf(sub, 96, "%s", L("compass \xC2\xB7 location", "компас \xC2\xB7 локація"));
       snprintf(right, 8, "%s", h >= 0 ? "N" : "--"); } break;
-    case M_LORA: {
-      if (!mesh::radioOk()) snprintf(sub, 96, "%s", mesh::isEnabled() ? L("radio did not start", "радіо не запустилось") : L("LoRa is off", "LoRa вимкнено"));
-      else { char f[16]; snprintf(f, sizeof(f), "%.3f", mesh::freqMHz()); int k = strlen(f); while (k > 0 && f[k - 1] == '0') f[--k] = 0;
-        snprintf(sub, 96, "%s MHz \xC2\xB7 %lu %s", f, (unsigned long)mesh::sniffTotal(), L("packets heard", "пакетів почуто")); }
-      snprintf(right, 8, "%s", mesh::radioOk() ? "RX" : L("OFF", "ВИМК")); } break;
+    case M_SCAN: {
+      int nn = scan::nodeCount();
+      if (nn) snprintf(sub, 96, "%d %s \xC2\xB7 Meshtastic \xC2\xB7 MeshCore \xC2\xB7 LoRaWAN", nn, L("found", "знайдено"));
+      else snprintf(sub, 96, "%s", L("other networks: Meshtastic, MeshCore, LoRaWAN", "інші мережі: Meshtastic, MeshCore, LoRaWAN"));
+      snprintf(right, 8, "%02d", nn > 99 ? 99 : nn); } break;
+    case M_RADAR: {
+      int np = scan::posCount();
+      snprintf(sub, 96, "%s \xC2\xB7 %d %s", L("ours and others by position", "наші й чужі за позицією"), np, L("others", "чужих"));
+      snprintf(right, 8, "%s", gps::hasFix() ? "GPS" : "--"); } break;
     case M_CHAT: { int u = chat::unread();
       if (u) snprintf(sub, 96, "%d %s", u, u > 1 ? L("new messages", "нових повідомлень") : L("new message", "нове повідомлення"));
       else snprintf(sub, 96, "%s", L("no new messages", "нових немає"));
@@ -495,7 +521,7 @@ void info(int i, char* sub, char* right) {
         snprintf(right, 8, "%s", es == ew::JAM ? "!!" : "?");
       }
     } break;
-    case M_SETTINGS: snprintf(sub, 96, "%s", L("radio \xC2\xB7 Wi-Fi \xC2\xB7 GPS \xC2\xB7 language", "радіо \xC2\xB7 Wi-Fi \xC2\xB7 GPS \xC2\xB7 мова")); snprintf(right, 8, "\xC2\xB7\xC2\xB7\xC2\xB7"); break;
+    case M_SETTINGS: snprintf(sub, 96, "%s", L("radio \xC2\xB7 SICH network \xC2\xB7 device \xC2\xB7 link", "радіо \xC2\xB7 мережа SICH \xC2\xB7 пристрій \xC2\xB7 зв'язок")); snprintf(right, 8, "\xC2\xB7\xC2\xB7\xC2\xB7"); break;
     default: snprintf(sub, 96, "%s", L("sniffer \xC2\xB7 link \xC2\xB7 scan \xC2\xB7 survey", "сніфер \xC2\xB7 лінк \xC2\xB7 скан \xC2\xB7 покриття")); snprintf(right, 8, "DEV"); break;
   }
 }
@@ -554,14 +580,15 @@ void compose() {
     char sbf[96]; snprintf(sbf, sizeof(sbf), "%s", sb); fit(sbf, CW - 60, fS);
     txt(sbf, 30, y + 30, fS, DIM);
     txt(rt, CW - 5, y + 23, fM, on || hot ? AC : FG, 1);
+    if ((i == M_SCAN || i == M_SETTINGS) && j > 0) canvas.drawFastHLine(10, y - 2, CW - 12, AC);   // a new group starts here
   }
   // scrollbar
   canvas.fillRect(208, Y0, 3, VIS * STEP - 3, DIM35);
   int th = (VIS * STEP - 3) * VIS / N;
   canvas.fillRect(208, Y0 + mOff * (VIS * STEP - 3 - th) / (N - VIS > 0 ? N - VIS : 1), 3, th, FG);
   radar();
-  char r[16]; snprintf(r, sizeof(r), "%d-%d / %d", mOff + 1, mOff + VIS < N ? mOff + VIS : N, N);
-  foot(L("\xE2\x96\xB2\xE2\x96\xBC SELECT  \xE2\x8F\x8E OPEN", "\xE2\x96\xB2\xE2\x96\xBC ВИБІР  \xE2\x8F\x8E ВІДКРИТИ"), r);
+  const char* grp = mSel < M_SCAN ? L("OURS", "НАШЕ") : (isAir(mSel) ? L("THE AIR", "ЕФІР") : "");
+  foot(L("\xE2\x96\xB2\xE2\x96\xBC SELECT  \xE2\x8F\x8E OPEN", "\xE2\x96\xB2\xE2\x96\xBC ВИБІР  \xE2\x8F\x8E ВІДКРИТИ"), grp);
 }
 // only the radar moves: redraw it and send just that rectangle
 void animate() {
@@ -586,14 +613,41 @@ void webValue(char* v);                       // SETTINGS row text of the web pa
 void btValue(char* v);                        // SETTINGS row text of BLUETOOTH (ui_bt.inc)
 void secValue(char* v);                       // SETTINGS row text of SECURITY (ui_sec.inc)
 void grpValue(char* v);                       // SETTINGS row text of SICH NETWORK (ui_grp.inc)
-enum { S_RADIO, S_GRP, S_NAME, S_SHAREPOS, S_WIFI, S_WEB, S_BT, S_SEC, S_LANG, S_GPS, S_SOUND, S_VOICE, S_SHADE, S_SCREEN, S_TIME, S_STORAGE, S_UPDATE, S_DEVICE, S_N };   // ABOUT is inside DEVICE now
+enum { S_RADIO, S_GRP, S_NAME, S_SHAREPOS, S_WIFI, S_WEB, S_BT, S_SEC, S_LANG, S_GPS, S_SOUND, S_VOICE, S_SHADE, S_SCREEN, S_TIME, S_STORAGE, S_UPDATE, S_DEVICE, S_LORAMON, S_N };   // ABOUT is inside DEVICE now
+// SETTINGS is two levels: the groups, then a group's settings (a group of one opens that one at once)
+enum { G_RADIO, G_NET, G_DEVICE, G_LINK, G_SEC, G_SYS, G_N };
+const int8_t GROUP[G_N][10] = {
+  {S_RADIO, S_LORAMON, -1},
+  {S_GRP, -1},
+  {S_NAME, S_SHAREPOS, S_GPS, S_TIME, S_LANG, S_SOUND, S_VOICE, S_SCREEN, S_SHADE, -1},
+  {S_WIFI, S_WEB, S_BT, -1},
+  {S_SEC, -1},
+  {S_STORAGE, S_UPDATE, S_DEVICE, -1},
+};
+int s_grp = -1;                              // -1: the list of groups
+int groupLen(int g) { int n = 0; while (n < 10 && GROUP[g][n] >= 0) n++; return n; }
+int listLen() { return s_grp < 0 ? G_N : groupLen(s_grp); }
+int itemAt(int row) { return s_grp < 0 || row < 0 || row >= groupLen(s_grp) ? -1 : GROUP[s_grp][row]; }
+int groupOf(int item) { for (int g = 0; g < G_N; g++) for (int k = 0; k < groupLen(g); k++) if (GROUP[g][k] == item) return g; return 0; }
+// where a setting's own page returns to: its row in its group (a group of one: the group's row)
+void goTo(int item) {
+  int g = groupOf(item);
+  if (groupLen(g) == 1) { s_grp = -1; g_sel = g; return; }
+  s_grp = g; g_sel = 0;
+  for (int k = 0; k < groupLen(g); k++) if (GROUP[g][k] == item) g_sel = k;
+}
+const char* groupName(int g) {
+  static const char* EN[G_N] = {"LORA RADIO", "SICH NETWORK", "DEVICE", "LINK", "SECURITY", "SYSTEM"};
+  static const char* UA[G_N] = {"РАДІО LORA", "МЕРЕЖА SICH", "ПРИСТРІЙ", "ЗВ'ЯЗОК", "ЗАХИСТ", "СИСТЕМА"};
+  return g_ua ? UA[g] : EN[g];
+}
 int sOff = 0;
 int s_verTaps = 0; uint32_t s_verT = 0;      // taps on the firmware line (7 = DEVELOPER unlock)
 uint32_t s_lockArm = 0;                      // LOCK DEV TOOLS tapped once: a second tap within 3 s locks
 constexpr int VIS = 5, Y0 = 47, STEP = 34;
 const char* name(int i) {
-  static const char* EN[S_N] = {"RADIO", "SICH NETWORK", "NODE NAME", "SHARE POSITION", "WI-FI", "WEB PANEL", "BLUETOOTH", "SECURITY", "LANGUAGE", "GPS", "SOUND", "VOICE LIMIT", "SHADE TIMEOUT", "SCREEN", "TIME", "STORAGE", "UPDATES", "DEVICE"};
-  static const char* UA[S_N] = {"РАДІО", "МЕРЕЖА SICH", "НАЗВА ВУЗЛА", "ДІЛИТИСЬ ПОЗИЦІЄЮ", "WI-FI", "ВЕБПАНЕЛЬ", "BLUETOOTH", "ЗАХИСТ", "МОВА", "GPS", "ЗВУК", "ЛІМІТ ГОЛОСУ", "ЧАС ШТОРКИ", "ЕКРАН", "ЧАС", "ПАМ'ЯТЬ", "ОНОВЛЕННЯ", "ПРИСТРІЙ"};
+  static const char* EN[S_N] = {"RADIO", "SICH NETWORK", "NODE NAME", "SHARE POSITION", "WI-FI", "WEB PANEL", "BLUETOOTH", "SECURITY", "LANGUAGE", "GPS", "SOUND", "VOICE LIMIT", "SHADE TIMEOUT", "SCREEN", "TIME", "STORAGE", "UPDATES", "DEVICE", "OUR CHANNEL MONITOR"};
+  static const char* UA[S_N] = {"РАДІО", "МЕРЕЖА SICH", "НАЗВА ВУЗЛА", "ДІЛИТИСЬ ПОЗИЦІЄЮ", "WI-FI", "ВЕБПАНЕЛЬ", "BLUETOOTH", "ЗАХИСТ", "МОВА", "GPS", "ЗВУК", "ЛІМІТ ГОЛОСУ", "ЧАС ШТОРКИ", "ЕКРАН", "ЧАС", "ПАМ'ЯТЬ", "ОНОВЛЕННЯ", "ПРИСТРІЙ", "МОНІТОР НАШОГО КАНАЛУ"};
   return g_ua ? UA[i] : EN[i];
 }
 // shade timeout + screen timeout (persisted in "ui")
@@ -648,28 +702,45 @@ void value(int i, char* v) {          // v holds 96 bytes
       break;
     case S_UPDATE: upd::value(v); break;
     case S_DEVICE: snprintf(v, 96, "%s", L("components \xC2\xB7 firmware \xC2\xB7 about SICH", "компоненти \xC2\xB7 прошивка \xC2\xB7 про SICH")); break;
+    case S_LORAMON: snprintf(v, 96, "%lu %s", (unsigned long)mesh::sniffTotal(), L("packets heard", "пакетів почуто")); break;
     default: v[0] = 0; break;
   }
 }
-void clampOff() { if (g_sel < 0) g_sel = 0; if (g_sel >= S_N) g_sel = S_N - 1;
-  if (g_sel < sOff) sOff = g_sel; if (g_sel > sOff + VIS - 1) sOff = g_sel - VIS + 1; if (sOff < 0) sOff = 0; if (sOff > S_N - VIS) sOff = S_N - VIS; }
+// the line under a group's name
+void groupValue(int g, char* v) {
+  switch (g) {
+    case G_RADIO: value(S_RADIO, v); break;
+    case G_NET:   value(S_GRP, v); break;
+    case G_SEC:   value(S_SEC, v); break;
+    case G_DEVICE: snprintf(v, 96, "%s \xC2\xB7 %s \xC2\xB7 GPS \xC2\xB7 %s \xC2\xB7 %s", mesh::ownerName(), g_ua ? "Українська" : "English", L("sound", "звук"), L("screen", "екран")); break;
+    case G_LINK:  value(S_WIFI, v); { size_t k = strlen(v); snprintf(v + k, 96 - k, " \xC2\xB7 %s \xC2\xB7 Bluetooth", L("web panel", "вебпанель")); } break;
+    default:      snprintf(v, 96, "%s", L("storage \xC2\xB7 updates \xC2\xB7 about the device", "пам'ять \xC2\xB7 оновлення \xC2\xB7 про пристрій")); break;
+  }
+}
+void clampOff() { int n = listLen(); if (g_sel < 0) g_sel = 0; if (g_sel >= n) g_sel = n - 1;
+  if (g_sel < sOff) sOff = g_sel; if (g_sel > sOff + VIS - 1) sOff = g_sel - VIS + 1; if (sOff > n - VIS) sOff = n - VIS; if (sOff < 0) sOff = 0; }
 void compose() {
   canvas.fillScreen(BG);
   hdr();
-  char pos[12]; snprintf(pos, sizeof(pos), "%d / %d", g_sel + 1, S_N);
-  sub(L("SETTINGS", "НАЛАШТУВАННЯ"), pos);
+  int n = listLen();
+  char pos[12]; snprintf(pos, sizeof(pos), "%d / %d", g_sel + 1, n);
+  sub(s_grp < 0 ? L("SETTINGS", "НАЛАШТУВАННЯ") : groupName(s_grp), pos);
   clampOff();
-  for (int j = 0; j < VIS; j++) {
+  for (int j = 0; j < VIS && sOff + j < n; j++) {
     int i = sOff + j, y = Y0 + j * STEP; bool on = i == g_sel;
     if (on) cc(4, y, 300, 31, 5, FG12, AC, 1); else cc(4, y, 300, 31, 5, BG, DIM);
-    txt(name(i), 12, y + 14, fM, on ? AC : FG);
-    char v[96]; value(i, v); fit(v, 270, fS);
+    char v[96];
+    if (s_grp < 0) { txt(groupName(i), 12, y + 14, fM, on ? AC : FG); groupValue(i, v); }
+    else { txt(name(itemAt(i)), 12, y + 14, fM, on ? AC : FG); value(itemAt(i), v); }
+    fit(v, 270, fS);
     txt(v, 12, y + 27, fS, DIM);
     txt("\xE2\x80\xBA", 296, y + 20, fM, on ? AC : DIM, 1);
   }
-  int Hs = VIS * STEP - 3, th = Hs * VIS / S_N, ty = Y0 + (Hs - th) * sOff / (S_N - VIS);
-  canvas.fillRect(309, Y0, 4, Hs, DIM35);
-  canvas.fillRect(309, ty, 4, th, FG);
+  if (n > VIS) {
+    int Hs = VIS * STEP - 3, th = Hs * VIS / n, ty = Y0 + (Hs - th) * sOff / (n - VIS);
+    canvas.fillRect(309, Y0, 4, Hs, DIM35);
+    canvas.fillRect(309, ty, 4, th, FG);
+  }
   foot(L("\xE2\x96\xB2\xE2\x96\xBC SELECT  \xE2\x8F\x8E OPEN", "\xE2\x96\xB2\xE2\x96\xBC ВИБІР  \xE2\x8F\x8E ВІДКРИТИ"));
 }
 // tap on the firmware line / the LOCK button: 0 nothing, 1 redraw, 2 open the unlock screen
@@ -692,7 +763,7 @@ int rowAt(int x, int y) {
   if (x > 304 || y < Y0 || y >= Y0 + VIS * STEP) return -1;
   int j = (y - Y0) / STEP;
   if ((y - Y0) % STEP > 31) return -1;
-  return sOff + j;
+  return sOff + j < listLen() ? sOff + j : -1;
 }
 }  // namespace settings
 
@@ -865,13 +936,13 @@ bool     s_on = false, s_voice = false;
 bool     s_sos = false; uint32_t s_sosOut = 0;         // a sticky shade (SOS / EW): stays until a button, then slides up
 bool     s_ew = false; int s_ewBand = 0;               // the sticky shade is an EW alert
 uint32_t s_t0 = 0, s_peer = 0;
-char     s_from[32], s_text[160], s_tm[8];
+char     s_from[96], s_text[160], s_tm[8];
 int      s_focus = 0;                                   // S3: the button the knob is on (0..2)
 constexpr int SH = 80, IN_MS = 220, OUT_MS = 200;
 void show(uint32_t from, uint32_t peer, const char* text, bool isVoice) {
   if (s_on && s_sos) return;                                    // an SOS on the shade is not replaced by a message
-  char f[32], pn[32]; chat::peerName(from, f, sizeof(f)); chat::peerName(peer, pn, sizeof(pn));
-  if (peer == chat::ALL) snprintf(s_from, sizeof(s_from), "%s \xC2\xB7 %s", pn, f);
+  char f[32], pn[48]; chat::peerName(from, f, sizeof(f)); chat::peerName(peer, pn, sizeof(pn));
+  if (peer == chat::ALL || peer == mesh::OPEN_CH) snprintf(s_from, sizeof(s_from), "%s \xC2\xB7 %s", pn, f);
   else snprintf(s_from, sizeof(s_from), "%s", f);
   s_peer = peer;
   snprintf(s_text, sizeof(s_text), "%s", text);
@@ -966,7 +1037,7 @@ void draw() {
   canvas.drawFastHLine(0, oy + SH - 1, W, AC); canvas.drawFastHLine(0, oy + SH - 2, W, AC);
   float left = t < IN_MS ? 1.0f : (t < IN_MS + show ? 1.0f - (float)(t - IN_MS) / show : 0.0f);
   canvas.fillRect(0, oy + SH - 6, (int)(W * left), 3, mix(PN, FG, 0.55f));
-  char b[48];
+  char b[112];
   snprintf(b, sizeof(b), "\xE2\x9C\x89 %s", s_from);
   fit(b, 200, fM); txt(b, 6, oy + 17, fM, AC);
   snprintf(b, sizeof(b), "%s \xC2\xB7 %d %s", s_tm, chat::unread(s_peer), L("new", "нов."));
@@ -1053,9 +1124,20 @@ int listTouch(ListNav& L5, int y0, const touch::Gesture& g, int* row) {         
   return 0;
 }
 // the knob's card in a list: '▶' + name on the first line, a dim second line
-void listText(int y, const char* name, const char* line2, bool on, int cw, int rightW = 0) {
-  char a[64]; snprintf(a, sizeof(a), "%s", name); fit(a, cw - 24 - rightW, fM);
-  txt(a, 12, y + 14, fM, on ? AC : FG);
+// a padlock 10 x 13 (top-left x, y): closed = our network, open = the open network (unprotected)
+void lockIcon(int x, int y, uint16_t c, bool open) {
+  canvas.fillRect(x, y + 6, 10, 7, c);
+  canvas.fillRect(x + 4, y + 8, 2, 3, BG);                         // the keyhole
+  canvas.drawFastHLine(x + 3, y, 4, c); canvas.drawFastHLine(x + 3, y + 1, 4, c);
+  canvas.fillRect(x + 1, y + 1, 2, 5, c);
+  canvas.fillRect(x + 7, y + 1, 2, open ? 2 : 5, c);               // the shackle: off its right side when open
+}
+enum { LI_NONE = 0, LI_NET, LI_OPEN };
+void listText(int y, const char* name, const char* line2, bool on, int cw, int rightW = 0, int icon = LI_NONE) {
+  int nx = 12;
+  if (icon) { lockIcon(12, y + 2, icon == LI_OPEN ? DIMTXT : (on ? AC : FG), icon == LI_OPEN); nx = 27; }
+  char a[64]; snprintf(a, sizeof(a), "%s", name); fit(a, cw - 24 - rightW - (nx - 12), fM);
+  txt(a, nx, y + 14, fM, on ? AC : FG);
   char b[128]; snprintf(b, sizeof(b), "%s", line2); fit(b, cw - 24 - rightW, fS);
   txt(b, 12, y + 27, fS, DIM);
 }
@@ -1079,12 +1161,15 @@ void compose() {
       listText(y, L("ALL MESSAGES", "УСІ ПОВІДОМЛЕННЯ"), am, on, cw); continue; }
     if (i == nc + 1) { listText(y, L("+ NEW CHAT", "+ НОВИЙ ЧАТ"), L("pick a node to write to", "вибрати вузол, якому писати"), true, cw); continue; }
     chat::Conv c; if (!chat::conv(i, c)) continue;
-    char nm[16]; chat::peerName(c.peer, nm, sizeof(nm));
+    char nm[48]; chat::peerName(c.peer, nm, sizeof(nm));
+    int ic = c.peer == chat::ALL ? LI_NET : c.peer == mesh::OPEN_CH ? LI_OPEN : LI_NONE;
     char pv[96];
-    if (!c.count) snprintf(pv, sizeof(pv), "%s", L("no messages yet", "ще немає повідомлень"));
+    if (!c.count && c.peer == chat::ALL) snprintf(pv, sizeof(pv), "%s \xC2\xB7 %s", L("private network", "приватна мережа"), mid::founder() ? L("created", "створена") : L("joined", "приєднано"));
+    else if (!c.count && c.peer == mesh::OPEN_CH) snprintf(pv, sizeof(pv), "%s", L("anyone can read \xC2\xB7 receive only", "читає будь-хто \xC2\xB7 лише прийом"));
+    else if (!c.count) snprintf(pv, sizeof(pv), "%s", L("no messages yet", "ще немає повідомлень"));
     else if (c.lastKind == chat::VOICE) snprintf(pv, sizeof(pv), "%s\xE2\x99\xAA %s 0:%02d", c.lastMine ? L("You: ", "Ви: ") : "", L("voice", "голос"), (c.lastDurMs + 500) / 1000);
     else snprintf(pv, sizeof(pv), "%s%s", c.lastMine ? L("You: ", "Ви: ") : "", c.preview);
-    listText(y, nm, pv, on, cw, c.unread ? 30 : (c.count ? 34 : 0));
+    listText(y, nm, pv, on, cw, c.unread ? 30 : (c.count ? 34 : 0), ic);
     if (c.count) { char t[6]; hhmm(c.lastTs, t); txt(t, xr, y + 13, fS, DIM, 1); }
     if (c.unread) {                                                   // unread badge
       char u[6]; snprintf(u, sizeof(u), "%d", c.unread > 99 ? 99 : c.unread);
@@ -1303,51 +1388,7 @@ void distBearing(double la1, double lo1, double la2, double lo2, float& km, floa
 void kmText(float km, char* o, int n) { if (km < 1) snprintf(o, n, "%d m", (int)(km * 1000)); else if (km < 10) snprintf(o, n, "%.1f km", km); else snprintf(o, n, "%d km", (int)km); }
 
 // ================================================================= map POINT as a chat text
-// "◎ POINT 50.46321N 30.55213E": readable as plain text, goes through the chat (ACK, history)
-void pointText(double la, double lo, char* o, int n) {
-  snprintf(o, n, "\xE2\x97\x8E POINT %.5f%c %.5f%c", fabs(la), la < 0 ? 'S' : 'N', fabs(lo), lo < 0 ? 'W' : 'E');
-}
-// "50.46321°N 30.55213°E"
-void llText(double la, double lo, char* o, int n, int dec = 5) {
-  snprintf(o, n, "%.*f\xC2\xB0%c %.*f\xC2\xB0%c", dec, fabs(la), la < 0 ? 'S' : 'N', dec, fabs(lo), lo < 0 ? 'W' : 'E');
-}
-// two numbers "lat, lon" / "lat lon", each may end with N/S (E/W); false = not that format or out of range
-bool parseLL(const char* s, double& la, double& lo) {
-  // one number; the hemisphere letter may stand before or after it ("N50.46", "50.46 N", "50.46°N");
-  // a letter together with a sign ("-50.1S") is ambiguous -> rejected
-  auto num = [](const char*& p, double& v, char pos, char neg) -> bool {
-    while (*p == ' ' || *p == ',' || *p == ';') p++;
-    int hemi = 0;
-    char c0 = *p & ~0x20;
-    if (c0 == pos) { hemi = 1; p++; } else if (c0 == neg) { hemi = -1; p++; }
-    while (*p == ' ') p++;
-    bool sign = *p == '-' || *p == '+';
-    char* e; v = strtod(p, &e);
-    if (e == p) return false;
-    p = e;
-    if ((uint8_t)p[0] == 0xC2 && (uint8_t)p[1] == 0xB0) p += 2;       // optional °
-    if (!hemi) {
-      const char* q = p; while (*q == ' ') q++;
-      char c = *q & ~0x20;
-      if (c == pos) { hemi = 1; p = q + 1; } else if (c == neg) { hemi = -1; p = q + 1; }
-    }
-    if (hemi && sign) return false;
-    if (hemi < 0) v = -v;
-    return true;
-  };
-  const char* p = s;
-  if (!num(p, la, 'N', 'S') || !num(p, lo, 'E', 'W')) return false;
-  while (*p == ' ') p++;
-  if (*p) return false;
-  return la >= -90 && la <= 90 && lo >= -180 && lo <= 180 && !(la == 0 && lo == 0);
-}
-// a chat text that is a POINT (ours, or typed by hand: "POINT 50.1 30.2")
-bool parsePoint(const char* t, double& la, double& lo) {
-  if (!strncmp(t, "\xE2\x97\x8E", 3)) t += 3;
-  while (*t == ' ') t++;
-  if (strncmp(t, "POINT ", 6)) return false;
-  return parseLL(t + 6, la, lo);
-}
+#include "pointfmt.inc"
 
 // ================================================================= CHAT: one conversation
 // S3 knob: the input row at the bottom is chosen by default.
@@ -1361,7 +1402,10 @@ namespace thread {
 uint32_t s_peer = chat::ALL;
 char     s_draft[mesh::MAX_TEXT + 1] = "";
 int      s_scroll = 0;                       // px up from the newest message
-int      s_sel = -1;                         // the knob: -1 = the input row, else a message (0 = oldest)
+int      s_sel = -1;                         // the knob: -1 = the input row, else a message (0 = oldest), DEL = delete
+constexpr int DEL = -2;                      // above the oldest message: delete the chat (press twice)
+uint32_t s_delArm = 0;                       // the first press on DEL: when (the second one within 4 s deletes)
+bool     s_gone = false;                     // a personal chat was deleted: main goes back to the list
 uint32_t s_selId = 0;                        // ...and its id: the index moves when the store drops its oldest entry
 uint32_t s_playNext = 0;                     // a voice message to start once the one playing has stopped
 bool     s_ptt = false;                      // recording a voice message
@@ -1372,7 +1416,7 @@ constexpr int TOP = 46, BOTTOM = 191, IY = 196, IH = 22, GAP = 6, COLS = 46;
 bool cancelRec();
 void open(uint32_t peer) {
   cancelRec();                                           // never carry a recording into another conversation
-  s_peer = peer; s_scroll = 0; s_sel = -1; s_selId = 0; s_playNext = 0; s_draft[0] = 0;
+  s_peer = peer; s_scroll = 0; s_sel = -1; s_selId = 0; s_playNext = 0; s_draft[0] = 0; s_delArm = 0; s_gone = false;
   kbl::init();
   chat::markRead(peer);
 }
@@ -1428,7 +1472,7 @@ void metaMine(const chat::Entry& e, char* o, int n) {
 void metaTheirs(const chat::Entry& e, char* o, int n) {
   char t[6]; hhmm(e.ts, t);
   char who[24] = "";
-  if (e.peer == chat::ALL) { char nm[12]; chat::peerName(e.from, nm, sizeof(nm)); snprintf(who, sizeof(who), "%s \xC2\xB7 ", nm); }
+  if (e.peer == chat::ALL || e.peer == mesh::OPEN_CH) { char nm[12]; chat::peerName(e.from, nm, sizeof(nm)); snprintf(who, sizeof(who), "%s \xC2\xB7 ", nm); }
   if (e.kind == chat::VOICE) {
     if (e.pktsDone < e.pkts) snprintf(o, n, "%s%s \xC2\xB7 %d s \xC2\xB7 RX %d/%d", who, t, (e.durMs + 500) / 1000, e.pktsDone, e.pkts);
     else snprintf(o, n, "%s%s \xC2\xB7 %d s", who, t, (e.durMs + 500) / 1000);
@@ -1509,7 +1553,8 @@ void drawBubble(const chat::Entry& e, int y, int h, bool sel) {
   txt(meta, mine ? x + w - 8 : x + 8, y + 28, fS, mine && e.status == chat::FAILED ? AC : DIM, mine ? 1 : -1);
 }
 void info(char* o, int n) {
-  if (s_peer == chat::ALL) { snprintf(o, n, "%s \xC2\xB7 %d %s", L("broadcast", "усім"), mesh::nodeCount(), L("nodes", "вузлів")); return; }
+  if (s_peer == chat::ALL) { snprintf(o, n, "%s \xC2\xB7 %d %s", mid::founder() ? L("created", "створена") : L("joined", "приєднано"), mesh::nodeCount(), L("nodes", "вузлів")); return; }
+  if (s_peer == mesh::OPEN_CH) { snprintf(o, n, "%s", L("receive only", "лише прийом")); return; }
   mesh::NodeInfo t;
   if (mesh::nodeFind(s_peer, t)) { char hp[16]; hopsText(t.hops, hp, sizeof(hp)); snprintf(o, n, "%s \xC2\xB7 %d dBm", hp, t.rssi); return; }
   snprintf(o, n, "%s", L("not heard yet", "ще не чути"));
@@ -1523,11 +1568,14 @@ void syncSel() {
   s_sel = -1; s_selId = 0;                               // gone: back to the input row
 }
 void remember() { chat::Entry e; s_selId = (s_sel >= 0 && chat::get(s_peer, s_sel, e)) ? e.id : 0; }
+bool readOnly() { return s_peer == mesh::OPEN_CH; }       // the open network: receive only
+bool armed() { return s_delArm && millis() - s_delArm < 4000; }
 bool recording() { voice::State vs = voice::state(); return s_ptt || vs == voice::REC || (vs == voice::SENDING && voice::sendTotal() == 0); }
 void compose() {
   canvas.fillScreen(BG);
   hdr();
-  char nm[16], inf[48]; chat::peerName(s_peer, nm, sizeof(nm)); info(inf, sizeof(inf));
+  char nm[48], inf[48]; chat::peerName(s_peer, nm, sizeof(nm)); info(inf, sizeof(inf));
+  fit(nm, 180, fM);                                      // a long network name never runs into the line on the right
   sub(nm, inf);
   if (chat::unread(s_peer)) chat::markRead(s_peer);
   syncSel();
@@ -1535,17 +1583,19 @@ void compose() {
   if (s_sel >= n) { s_sel = n - 1; remember(); }
   // keep the chosen message in view (the input row = the newest at the bottom)
   int selKind = -1; chat::Entry selE;
-  if (s_sel < 0) s_scroll = 0;
+  if (s_sel == DEL && !n) s_sel = -1;
+  if (s_sel == -1) s_scroll = 0;
   else {
+    int f = s_sel == DEL ? 0 : s_sel, top = TOP + (s_sel == DEL ? 30 : 0);   // DEL: the oldest one, under the delete bar
     int acc = 0, h = 0;
-    for (int i = n - 1; i >= s_sel; i--) {
+    for (int i = n - 1; i >= f; i--) {
       chat::Entry e; if (!chat::get(s_peer, i, e)) continue;
-      h = bubbleH(e); acc += h; if (i > s_sel) acc += GAP;
+      h = bubbleH(e); acc += h; if (i > f) acc += GAP;
       if (i == s_sel) { selE = e; double la, lo; selKind = kindOf(e, la, lo); }
     }
     int yt = BOTTOM + s_scroll - acc, yb = yt + h;
     if (yb > BOTTOM) s_scroll -= yb - BOTTOM;
-    if (yt < TOP) s_scroll += TOP - yt;                   // taller than the view: its top wins
+    if (yt < top) s_scroll += top - yt;                   // taller than the view: its top wins
     if (s_scroll < 0) s_scroll = 0;
   }
   // messages, newest at the bottom
@@ -1559,9 +1609,17 @@ void compose() {
     y -= GAP;
   }
   canvas.clearClipRect();
+  if (s_sel == DEL) {                                     // the delete bar: the second press deletes
+    bool a = armed();
+    cc(4, TOP + 2, 312, 24, 5, a ? AC : PN, AC, 2);
+    const char* t = a ? L("PRESS AGAIN TO DELETE", "НАТИСНІТЬ ЩЕ РАЗ, ЩОБ ВИДАЛИТИ")
+                      : (s_peer == chat::ALL || s_peer == mesh::OPEN_CH) ? L("\xC3\x97 CLEAR THE HISTORY", "\xC3\x97 ОЧИСТИТИ ІСТОРІЮ")
+                                                                         : L("\xC3\x97 DELETE THE CHAT", "\xC3\x97 ВИДАЛИТИ ЧАТ");
+    txt(t, 160, TOP + 19, fM, a ? BG : AC, 0);
+  }
   if (!n) {
     txt(L("NO MESSAGES YET", "ЩЕ НЕМАЄ ПОВІДОМЛЕНЬ"), 160, 104, fM, DIM, 0);
-    txt(L("type on the keyboard \xC2\xB7 or press for voice", "пишіть на клавіатурі \xC2\xB7 або натисніть для голосу"), 160, 124, fS, DIM, 0);
+    if (!readOnly()) txt(L("type on the keyboard \xC2\xB7 or press for voice", "пишіть на клавіатурі \xC2\xB7 або натисніть для голосу"), 160, 124, fS, DIM, 0);
   }
   // recording / sending / an error of the last try
   voice::State vs = voice::state();
@@ -1586,8 +1644,9 @@ void compose() {
     char er[64]; snprintf(er, sizeof(er), "%s", voice::lastError()); fit(er, 300, fS);
     txt(er, 160, 179, fS, AC, 0);
   }
-  // input row: the typed text (CardKB) + EN/UA, and the knob's button SEND / VOICE
-  bool onIn = s_sel < 0;
+  // input row: the typed text (CardKB) + EN/UA, and the knob's button SEND / VOICE (none in the open network)
+  bool onIn = s_sel == -1;
+  if (!readOnly()) {
   cc(4, IY, 240, IH, 5, BG, onIn ? AC : DIM);
   const char* tail = s_draft;
   int chars = 0; for (const char* q = s_draft; *q; q++) if (((uint8_t)*q & 0xC0) != 0x80) chars++;
@@ -1599,14 +1658,17 @@ void compose() {
   const char* bl = recording() ? L("SEND", "НАДІСЛ.") : (s_draft[0] ? L("SEND", "НАДІСЛ.") : L("VOICE", "ГОЛОС"));
   if (onIn) cc(248, IY, 68, IH, 5, FG30, AC, 2); else cc(248, IY, 68, IH, 5, FG12, mix(DIM, AC, 0.4f), 1);
   txt(bl, 282, IY + 16, fM, onIn ? AC : FG, 0);
+  }
   // footer: what the knob does now
   char pos[16] = "";
   if (s_sel >= 0) snprintf(pos, sizeof(pos), "%d / %d", s_sel + 1, n);
   if (recording()) foot(L("HOLD \xE2\x8F\x8E SEND  ESC CANCEL", "ТРИМАТИ \xE2\x8F\x8E НАДІСЛАТИ  ESC СКАСУВАТИ"), "", false);
+  else if (s_sel == DEL) foot(L("\xE2\x8F\x8E DELETE  \xE2\x96\xBC MSGS", "\xE2\x8F\x8E ВИДАЛИТИ  \xE2\x96\xBC ПОВІД."));
   else if (s_sel >= 0 && selKind == 1) foot(voice::playingId() == selE.id ? L("\xE2\x8F\x8E STOP  \xE2\x96\xB2\xE2\x96\xBC MSGS", "\xE2\x8F\x8E СТОП  \xE2\x96\xB2\xE2\x96\xBC ПОВІД.")
                                                                     : L("\xE2\x8F\x8E PLAY  \xE2\x96\xB2\xE2\x96\xBC MSGS", "\xE2\x8F\x8E СЛУХАТИ  \xE2\x96\xB2\xE2\x96\xBC ПОВІД."), pos);
   else if (s_sel >= 0 && selKind == 2) foot(L("\xE2\x8F\x8E MAP  \xE2\x96\xB2\xE2\x96\xBC MSGS", "\xE2\x8F\x8E КАРТА  \xE2\x96\xB2\xE2\x96\xBC ПОВІД."), pos);
   else if (s_sel >= 0) foot(L("\xE2\x96\xB2\xE2\x96\xBC MESSAGES", "\xE2\x96\xB2\xE2\x96\xBC ПОВІДОМЛЕННЯ"), pos);
+  else if (readOnly()) foot(n ? L("\xE2\x96\xB2 MESSAGES", "\xE2\x96\xB2 ПОВІДОМЛЕННЯ") : "");
   else if (s_draft[0]) foot(L("HOLD \xE2\x8F\x8E SEND  TAB EN/UA", "ТРИМАТИ \xE2\x8F\x8E НАДІСЛАТИ"));
   else foot(L("HOLD \xE2\x8F\x8E VOICE  \xE2\x96\xB2 MSGS", "ТРИМАТИ \xE2\x8F\x8E ГОЛОС"),
             keyboard::present() ? "TAB EN/UA" : L("no keyboard", "без клавіатури"));
@@ -1620,8 +1682,11 @@ void send() {
 void step(int d) {
   if (s_ptt) return;
   int n = chat::count(s_peer);
+  s_delArm = 0;
   if (!n) { s_sel = -1; return; }
-  if (s_sel < 0) { if (d < 0) { s_sel = n + d; if (s_sel < 0) s_sel = 0; remember(); } return; }
+  if (s_sel == DEL) { if (d > 0) { s_sel = d - 1 < n ? d - 1 : n - 1; remember(); } return; }
+  if (s_sel == -1) { if (d < 0) { s_sel = n + d; if (s_sel < 0) s_sel = 0; remember(); } return; }
+  if (s_sel == 0 && d < 0) { s_sel = DEL; return; }           // past the oldest: the delete bar
   s_sel += d;
   if (s_sel >= n) s_sel = -1;
   else if (s_sel < 0) s_sel = 0;
@@ -1630,6 +1695,16 @@ void step(int d) {
 // the knob pressed (or Enter on the CardKB)
 void press() {
   if (s_ptt) { s_ptt = false; s_lvlT = millis(); voice::pttUp(false); return; }   // recording: send it
+  if (s_sel == DEL) {                                     // first press arms, the second (within 4 s) deletes
+    if (!armed()) { s_delArm = millis(); return; }
+    s_delArm = 0;
+    if (voice::playingId()) voice::stop();
+    chat::clearConv(s_peer);
+    buzzer::confirm();
+    s_sel = -1; s_selId = 0; s_scroll = 0;
+    if (s_peer != chat::ALL && s_peer != mesh::OPEN_CH) s_gone = true;   // a personal chat is gone: back to the list
+    return;
+  }
   syncSel();
   if (s_sel >= 0) {
     chat::Entry e; if (!chat::get(s_peer, s_sel, e)) return;
@@ -1642,6 +1717,7 @@ void press() {
     else if (k == 2) { s_openPt = true; s_ptLa = la; s_ptLo = lo; }
     return;
   }
+  if (readOnly()) { if (voice::state() == voice::PLAYING) voice::stop(); return; }   // the open network: nothing to send
   if (s_draft[0]) { send(); return; }
   if (voice::state() == voice::PLAYING) { voice::stop(); return; }              // first press only stops the playback
   if (voice::state() != voice::IDLE) { buzzer::error(); return; }               // a clip is still going out
@@ -1672,6 +1748,7 @@ bool busy() { return s_ptt || voice::state() != voice::IDLE; }
 // CardKB: typing goes to the input row; Enter = the knob's press
 bool onKey(uint8_t k) {
   if (k == keyboard::K_ENTER) { press(); return true; }
+  if (readOnly()) return false;                           // the open network: no typing
   if (k == '.') {                                         // the keypad's Enter: short = '.', long = Enter
     s_sel = -1;
     if (kbl::dot(s_draft, sizeof(s_draft)) == 2) press();
@@ -2091,7 +2168,7 @@ void compose() {
 int tap(int, int) { return 0; }              // (touch build only)
 }  // namespace mapxy
 
-// ================================================================= MAP: send the POINT (# ALL or a node)
+// ================================================================= MAP: send the POINT (our channel or a node)
 namespace mapsend {
 ListNav nav;
 constexpr int Y0 = LIST_Y0;
@@ -2110,7 +2187,7 @@ void compose() {
   listFrame(nav, Y0, cw);
   for (int j = 0; j < ListNav::VIS && nav.off + j < nav.n; j++) {
     int i = nav.off + j, y = Y0 + j * ListNav::STEP; bool on = i == nav.sel;
-    if (i == 0) { listText(y, "# ALL", L("broadcast to all nodes", "усім вузлам"), on, cw); continue; }
+    if (i == 0) { char nn[32]; chat::peerName(chat::ALL, nn, sizeof(nn)); listText(y, nn, L("our network's channel", "канал нашої мережі"), on, cw, 0, LI_NET); continue; }
     const NV& v = s_nv[i - 1];
     char nm[26]; mesh::nodeName(v.id, nm, sizeof(nm));
     mesh::NodeInfo ni; char hp[16] = "? hops", where[40] = "", d[96];

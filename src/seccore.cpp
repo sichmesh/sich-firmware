@@ -15,6 +15,7 @@
 #include "esp_partition.h"
 #include "esp_random.h"
 #include "esp_log.h"
+#include <esp_bt.h>
 #include <WiFi.h>
 #else
 #include <stdlib.h>
@@ -98,7 +99,8 @@ void random(void* out, size_t n) { esp_fill_random(out, n); }
 // (ESP-IDF "Random Number Generation"); bootloader_random_enable() is not in the Arduino libraries,
 // so Wi-Fi is started for a moment (once: only when a key is made)
 static void trueRandom(void* out, size_t n) {
-  const bool rf = WiFi.getMode() != WIFI_OFF;
+  // Wi-Fi or Bluetooth running = the RF already feeds the RNG (Heltec: Bluetooth is on, Wi-Fi must stay off next to it)
+  const bool rf = WiFi.getMode() != WIFI_OFF || esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_ENABLED;
   if (!rf) { WiFi.mode(WIFI_STA); delay(100); }
   esp_fill_random(out, n);
   if (!rf) WiFi.mode(WIFI_OFF);

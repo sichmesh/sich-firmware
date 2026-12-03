@@ -28,6 +28,7 @@ typedef void (*PushFn)(String& out);           // live status for the WebSocket,
 void setPush(PushFn f);
 
 bool start();                  // HTTP server on port 80 (the Wi-Fi must be up)
+const char* startError();      // why the last start() failed ("" = it did not)
 void stop();
 bool running();
 void service();                // from loop()

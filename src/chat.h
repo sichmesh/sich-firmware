@@ -2,11 +2,11 @@
 //  chat.h  -  SICH-P4 conversations: texts + voice messages
 //
 //  One store for everything the CHAT screens show:
-//   • "# ALL" (broadcast) + one conversation per node we talk to
+//   • the open network (receive only), our network's channel (broadcast) + one conversation per node we talk to
 //   • texts (SICH TEXT packets) and voice clips (рація, SICH APP packets)
 //   • our messages: QUEUED -> SENT (on air) -> DELIVERED (ACK) / FAILED
 //       DM: want_ack, up to 3 transmissions, DELIVERED on the receiver's ACK
-//       # ALL: one transmission, DELIVERED when someone repeats it (implicit ACK)
+//       channel: one transmission, DELIVERED when someone repeats it (implicit ACK)
 //       radio off / airtime budget used up: stays QUEUED and goes out later
 //   • history on the SD card (/sdcard/sich/chat.log, append-only, compacted at boot)
 //
@@ -52,7 +52,7 @@ void begin();                                // after sdcard::begin(): loads the
 void tick();                                 // main loop: writes the history to the card / internal flash
 uint32_t changed();                          // grows on every change (UI redraws when it moves)
 
-int  convCount();                            // # ALL first, then by last activity
+int  convCount();                            // open network (when on), our channel, then by last activity
 bool conv(int i, Conv& out);
 int  convIndex(uint32_t peer);               // -1 = no such conversation yet
 
@@ -62,6 +62,7 @@ bool get(uint32_t peer, int i, Entry& out);  // oldest first
 int  unread();
 int  unread(uint32_t peer);
 void markRead(uint32_t peer);
+int  clearConv(uint32_t peer);                // delete a conversation (memory + card); returns the messages removed
 
 // queue a text (UTF-8, cut to MAX_TEXT bytes on a character boundary)
 bool sendText(uint32_t peer, const char* text);
@@ -82,7 +83,7 @@ bool voiceData(uint32_t id, uint8_t*& data, int& bytes, uint8_t& q, uint16_t& fr
 typedef bool (*TextFilter)(uint32_t from, uint32_t to, const char* text);
 void setTextFilter(TextFilter f);
 
-// "!a3f2" style name of a node, "# ALL" for broadcast
+// a node's name ("!a3f2" when unknown); the channel: our network's name; the open network: marked unprotected
 void peerName(uint32_t peer, char* out, int n);
 
 }  // namespace chat

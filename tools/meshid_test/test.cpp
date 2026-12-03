@@ -163,8 +163,8 @@ int main() {
     CHECK(mid::timeFloor() <= f2 + 20 * 60 + 20 * 15 + 60);
     CHECK(reboot() && mid::timeFloor() < fl + 13 * 3600); }
   g_wall = 0;
-  // ---- the epoch (spec 9): by certified members only when ALL aged ones that spoke are ahead and two of them
-  // are known for a day - up to the lowest of them (made-up keys cannot push us past an honest member); the send epoch
+  // ---- the epoch (spec 9): by certified members only when ALL aged ones that spoke are ahead and one of them
+  // is known for a day - up to the lowest of them (made-up keys cannot push us past an honest member); the send epoch
   // is the lowest the aged members say; keys with no certificate move nothing
   { for (int i = 0; i < 60; i++) { g_ms += 21 * 3600UL * 1000; mid::tick(); }                   // the epoch catches up with the floor
     const uint32_t e0 = mid::epoch();
@@ -208,6 +208,20 @@ int main() {
     // a network of two (one peer heard, not aged): its epoch, at most one ahead
     Fake d2 = fake(5); g_ms += 3700000; CHECK(mid::bind(d2.sid, d2.ed, false));
     mid::heardState(mid::epoch() + 3, mid::epoch() + 3, d2.sid); CHECK(mid::txEpoch() == mid::epoch() + 1);
+    g_ms += 4 * 3600UL * 1000; mid::tick();
+    // a network of two where we were off for days: its one certified member known a day is ahead -> we catch up
+    // to it (one is enough; the old claims of a, b, c expired above)
+    { mid::Peer* q = mid::peerBySid(d2.sid); CHECK(q); q->role = mid::ROLE_MEMBER; q->boundAt -= 30 * 3600; q->loaded = true;
+      const uint32_t ep = mid::epoch();
+      mid::heardState(ep + 3, ep + 3, d2.sid); CHECK(mid::epoch() == ep + 3 && mid::txEpoch() == ep + 3);
+      // one member alone: once in 20 h, 7 at most (a stolen device cannot run us far ahead frame by frame)
+      mid::heardState(ep + 20, ep + 20, d2.sid); CHECK(mid::epoch() == ep + 3);
+      g_ms += 21 * 3600UL * 1000;
+      mid::heardState(ep + 20, ep + 20, d2.sid); CHECK(mid::epoch() == ep + 10);
+      // known 6 h but not a day: alone it does not push
+      const uint32_t e2 = mid::epoch(); q->boundAt += 30 * 3600; q->boundAt -= 7 * 3600; g_ms += 21 * 3600UL * 1000;
+      mid::heardState(e2 + 2, e2 + 2, d2.sid); CHECK(mid::epoch() == e2);
+      q->role = mid::ROLE_NONE; q->boundAt += 7 * 3600; }
     g_ms += 4 * 3600UL * 1000; mid::tick(); }
   // ---- a GPS clock far ahead does not pull the epoch past what the aged peers say (the uptime floor still runs)
   { Fake a = fake(1), b = fake(2), c = fake(3); const uint32_t e1 = mid::epoch(), fu = mid::uptimeFloor();

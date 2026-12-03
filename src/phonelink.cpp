@@ -25,7 +25,7 @@ namespace {
 const char* UUID_SVC  = "925dff37-0a2f-4bd5-aea5-3212459a14ee";
 const char* UUID_TO   = "925d0001-0a2f-4bd5-aea5-3212459a14ee";
 const char* UUID_FROM = "925d0002-0a2f-4bd5-aea5-3212459a14ee";
-constexpr uint32_t IDLE_OFF_MS = 10UL * 60000UL;     // no phone this long: Bluetooth off
+constexpr uint32_t IDLE_OFF_MS = 10UL * 60000UL;     // no phone paired yet and none for this long: Bluetooth off
 constexpr uint32_t EVENT_MS = 2000;                  // a status event this often while READY
 constexpr uint16_t NO_CONN = 0xFFFF;
 
@@ -42,7 +42,11 @@ volatile uint16_t s_mtu = 23;
 volatile bool  s_secure = false, s_hello = false;
 volatile uint32_t s_passkey = 0;
 char   s_phone[40] = "";
+char   s_lang[4] = "";                                // the app's language from HELLO ("uk" / "en")
 uint32_t s_idleT = 0, s_evT = 0, s_evRevO = 0, s_evRevC = 0;
+uint32_t s_connAt = 0;                                // when the current phone connected
+constexpr uint32_t UNSECURED_MS = 45000;             // a link that is neither encrypted nor pairing for this long: dropped
+                                                     // (a stranger's idle connection would hold the device, advertising stopped)
 volatile uint32_t s_seq = 1;
 BLECharacteristic* s_from = nullptr;                   // FROM_DEVICE. Its handle exists only once the GATT server has
                                                      // started (NimBLE fills it in when advertising first starts), so it
@@ -64,6 +68,12 @@ volatile int s_netStatus = 0;
 uint8_t s_netBuf[2400]; volatile size_t s_netLen = 0;            // the answer lands here (ours: a late one cannot write into the caller's buffer)
 
 void touch() { s_seq++; }
+// a phone this device is bonded with (its keys are in the store): the link is encrypted at once with them
+bool bondedPeer(const ble_gap_conn_desc* d) {
+  ble_store_key_sec k{}; ble_store_value_sec v{};
+  k.peer_addr = d->peer_id_addr;
+  return ble_store_read_peer_sec(&k, &v) == 0;
+}
 bool secureNow(uint16_t h) {
   ble_gap_conn_desc d;
   return h != NO_CONN && ble_gap_conn_find(h, &d) == 0 && d.sec_state.encrypted && d.sec_state.authenticated;
@@ -104,10 +114,20 @@ void senderTask(void*) {
 // ---- callbacks (NimBLE host task)
 class SrvCb : public BLEServerCallbacks {
   void onConnect(BLEServer*, ble_gap_conn_desc* d) override {
-    s_conn = d->conn_handle; s_mtu = 23; s_secure = secureNow(d->conn_handle); s_hello = false; s_phone[0] = 0;
+    s_conn = d->conn_handle; s_mtu = 23; s_secure = secureNow(d->conn_handle); s_hello = false; s_phone[0] = 0; s_connAt = millis();
+    Serial.printf("PHONE LINK: phone connected (h%u, %s, bonded %d)\n", d->conn_handle,
+                  d->sec_state.encrypted ? "encrypted" : "open", (int)d->sec_state.bonded);
     s_in.reset(); touch();
+    // Pairing is the app's to start (it bonds first, then connects): a device that started it on every
+    // connection raced the app's own steps, and the app took the pairing in progress for a stale bond.
+    // A bonded phone: encryption with the stored keys at once (no code, nothing on its screen).
+    if (!d->sec_state.encrypted && bondedPeer(d)) {
+      const int rc = ble_gap_security_initiate(d->conn_handle);
+      Serial.printf("PHONE LINK: bonded phone, encrypting (%d)\n", rc);
+    }
   }
-  void onDisconnect(BLEServer*, ble_gap_conn_desc*) override {
+  void onDisconnect(BLEServer*, ble_gap_conn_desc* d) override {
+    Serial.printf("PHONE LINK: phone gone (h%u, was %s)\n", d ? d->conn_handle : 0, s_hello ? "ready" : s_secure ? "paired, no HELLO" : "not paired");
     s_conn = NO_CONN; s_secure = false; s_hello = false; s_passkey = 0; s_idleT = millis();
     if (s_netWait) { s_netStatus = 0; s_netWait = false; xSemaphoreGive(s_netDone); }
     if (s_on) BLEDevice::startAdvertising();
@@ -117,19 +137,45 @@ class SrvCb : public BLEServerCallbacks {
 };
 class SecCb : public BLESecurityCallbacks {
   uint32_t onPassKeyRequest() override { return 0; }                // we display, never type
-  void onPassKeyNotify(uint32_t pk) override { s_passkey = pk ? pk : 1000000; touch(); }   // 000000 is a valid code too
+  void onPassKeyNotify(uint32_t pk) override { s_passkey = pk ? pk : 1000000; Serial.println("PHONE LINK: pairing, code on the screen"); touch(); }   // 000000 is a valid code too
   bool onSecurityRequest() override { return true; }
   bool onConfirmPIN(uint32_t) override { return false; }            // numeric comparison is not offered
+  // the stack calls this one for every outcome; the one-argument version only follows a success. A failed or
+  // cancelled pairing (a wrong code, the phone's old keys for this address) must drop the link and the code too,
+  // or the device would sit "pairing" / "connected" for ever.
+  void onAuthenticationComplete(ble_gap_conn_desc* d, int status) override {
+    if (status != 0) {
+      if (!d || d->conn_handle != s_conn) return;                    // another (second) link: ours stays as it is
+      if (!s_passkey) {
+        // encryption with keys we do not have (the phone's old pairing, after FORGET PHONES): the link stays;
+        // the phone is refused every protected step and pairs anew (the app sees the refusals); 45 s at most
+        Serial.printf("PHONE LINK: the phone's keys are not ours (%d): it must pair anew\n", status);
+        s_secure = false; touch();
+        return;
+      }
+      Serial.printf("PHONE LINK: pairing failed (%d)\n", status);
+      s_passkey = 0; s_secure = false;
+      if (s_srv && d) s_srv->disconnect(d->conn_handle);
+      touch();
+      return;
+    }
+    onAuthenticationComplete(d);
+  }
   void onAuthenticationComplete(ble_gap_conn_desc* d) override {
     s_passkey = 0;
     s_secure = d && d->sec_state.encrypted && d->sec_state.authenticated;
+    Serial.printf("PHONE LINK: link secured: encrypted %d, authenticated %d, bonded %d, key %u\n", d ? (int)d->sec_state.encrypted : -1,
+                  d ? (int)d->sec_state.authenticated : -1, d ? (int)d->sec_state.bonded : -1, d ? (unsigned)d->sec_state.key_size : 0);
     if (!s_secure && s_srv && d) s_srv->disconnect(d->conn_handle);  // a failed or unauthenticated pairing: no link
     touch();
   }
 };
 class ToCb : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* c, ble_gap_conn_desc* d) override {
-    if (!d || d->conn_handle != s_conn || !secureNow(d->conn_handle)) return;   // the stack asks for pairing first; this is a second lock
+    if (!d || d->conn_handle != s_conn || !secureNow(d->conn_handle)) {        // the stack asks for pairing first; this is a second lock
+      Serial.printf("PHONE LINK: a write on an unsecured link dropped (h%u)\n", d ? d->conn_handle : 0);
+      return;
+    }
     s_secure = true;
     plink::Assembler::Msg m;
     if (!s_in.feed(c->getData(), c->getLength(), m)) return;
@@ -184,6 +230,7 @@ bool start() {
     sec->setAuthenticationMode(true, true, true);                    // bonding, MITM protection, Secure Connections
     sec->setPassKey(false);                                          // a random code ...
     sec->regenPassKeyOnConnect(true);                                // ... new for every connection
+    sec->setForceAuthentication(false);                              // never started by us on connect (see onConnect)
     BLEDevice::setSecurityCallbacks(&s_secCb);
     s_srv->setCallbacks(&s_srvCb);
     BLEService* svc = s_srv->createService(UUID_SVC);
@@ -217,6 +264,9 @@ void answerApi(uint8_t id, char* req) {
   String out; int code;
   if (!plink::opOk(req)) { out = "{\"error\":\"unknown\"}"; code = 404; }
   else code = s_api ? s_api(req, body, out) : 500;
+  if (out.length() + 2 > plink::MAX_MSG) {                          // never dropped in silence; "done": the change itself was made
+    out = String("{\"error\":\"the answer is too big for Bluetooth\",\"done\":") + (code < 300 ? "true}" : "false}"); code = 413;
+  }
   String a; a.reserve(out.length() + 2);
   a += (char)(code >> 8); a += (char)(code & 0xFF); a += out;
   send(plink::T_API_ANSWER, id, (const uint8_t*)a.c_str(), a.length());
@@ -224,10 +274,16 @@ void answerApi(uint8_t id, char* req) {
 void answerHello(uint8_t id, const char* json) {
   JsonDocument in; deserializeJson(in, json);
   snprintf(s_phone, sizeof(s_phone), "%s", (const char*)(in["device"] | ""));
+  snprintf(s_lang, sizeof(s_lang), "%s", (const char*)(in["lang"] | ""));
   JsonDocument d;
+#ifdef SICH_HELTEC_V4
+  d["proto"] = 1; d["board"] = "Heltec V4"; d["name"] = s_name;
+#else
   d["proto"] = 1; d["board"] = "S3"; d["name"] = s_name;
+#endif
   String w; serializeJson(d, w);
   send(plink::T_WELCOME, id, (const uint8_t*)w.c_str(), w.length());
+  Serial.printf("PHONE LINK: HELLO from \"%s\": WELCOME sent, ready\n", s_phone);
   s_hello = true; s_evT = 0; touch();
 }
 
@@ -255,10 +311,17 @@ void tick() {
   }
   if (!s_on) return;
   if (s_conn == NO_CONN) {
-    if (millis() - s_idleT > IDLE_OFF_MS) { setOn(false); Serial.println("PHONE LINK: no phone for 10 min, Bluetooth off"); }
+    // a paired phone that went away (its screen off, out of range) comes back by itself: wait for it, however long
+#ifndef SICH_HELTEC_V4                                               // Heltec V4: the app is its only control, Bluetooth stays on
+    if (millis() - s_idleT > IDLE_OFF_MS && !hasBond()) { setOn(false); Serial.println("PHONE LINK: no phone for 10 min, Bluetooth off"); }
+#endif
     return;
   }
   s_idleT = millis();
+  if (!s_secure && !s_passkey && millis() - s_connAt > UNSECURED_MS && s_srv) {   // nobody pairs, nothing encrypted
+    Serial.println("PHONE LINK: no pairing and no encryption for 45 s: link dropped");
+    s_srv->disconnect(s_conn); s_connAt = millis();
+  }
   if (s_hello && s_secure && s_push) {                              // the status event: every 2 s, at once on a new revision
     if (!s_evT || millis() - s_evT >= EVENT_MS) {
       s_evT = millis();
@@ -289,7 +352,17 @@ State state() {
 }
 uint32_t passkey() { return s_passkey == 1000000 ? 0 : s_passkey; }   // 0 shown as 000000 (passkey() != 0 checks use state())
 const char* phoneName() { return s_phone; }
-uint32_t offInMs() { uint32_t e = millis() - s_idleT; return s_on && s_conn == NO_CONN && e < IDLE_OFF_MS ? IDLE_OFF_MS - e : 0; }
+const char* phoneLang() { return s_lang; }
+bool hasBond() {
+  if (!s_started && !BLEDevice::getInitialized()) return false;
+  int n = 0;
+  return ble_store_util_count(BLE_STORE_OBJ_TYPE_PEER_SEC, &n) == 0 && n > 0;
+}
+#ifdef SICH_HELTEC_V4
+uint32_t offInMs() { return 0; }
+#else
+uint32_t offInMs() { uint32_t e = millis() - s_idleT; return s_on && s_conn == NO_CONN && e < IDLE_OFF_MS && !hasBond() ? IDLE_OFF_MS - e : 0; }
+#endif
 void forgetAll() {
   if (s_conn != NO_CONN && s_srv) s_srv->disconnect(s_conn);
   if (s_started || BLEDevice::getInitialized()) ble_store_clear();

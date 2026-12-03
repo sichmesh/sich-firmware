@@ -644,7 +644,7 @@ esp_err_t hApi(httpd_req_t* r) {
   op[k] = 0;
   if (post && !strcmp(op, "device")) strcpy(op, "device.set");
   static const char* READ_OPS[] = {"status", "device", "wifi", "radio", "backup", "chats", "chat", "nodes", "node", "ping", "map", "map.marks", "files", "fw",
-                                  "nav", "monitor", "feed", "diag", "orlyk", "orlyk.msgs", "net"};
+                                  "nav", "monitor", "feed", "diag", "orlyk", "orlyk.msgs", "net", "scan"};
   bool readOp = false; for (const char* x : READ_OPS) if (!strcmp(op, x)) readOp = true;
   if (post == readOp) return sendErr(r, 405, "method");          // reads are GET, every change is a POST (with X-SICH)
   char* body = nullptr;
@@ -990,12 +990,15 @@ void logoutAll() {
   if (s_h && s_wsN && httpd_queue_work(s_h, workLogout, nullptr) != ESP_OK) {}   // the live pages show the login
 }
 
+const char* s_startErr = "";
+const char* startError() { return s_startErr; }
 bool start() {
   if (s_h) return true;
+  s_startErr = "";
   if (!s_done) s_done = xSemaphoreCreateBinary();
   if (!s_callMx) s_callMx = xSemaphoreCreateMutex();
   if (!s_body) s_body = (char*)heap_caps_malloc(BODY_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  if (!s_done || !s_body || !s_callMx) return false;
+  if (!s_done || !s_body || !s_callMx) { s_startErr = "memory"; return false; }
   webpkg::load();
   wifinet::mdnsName();                                // made here once (the server task only reads it)
   httpd_config_t c = HTTPD_DEFAULT_CONFIG();
@@ -1008,7 +1011,8 @@ bool start() {
   c.send_wait_timeout = 10;
   c.close_fn = onClose;
   c.uri_match_fn = httpd_uri_match_wildcard;
-  if (httpd_start(&s_h, &c) != ESP_OK) { s_h = nullptr; return false; }
+  esp_err_t he = httpd_start(&s_h, &c);
+  if (he != ESP_OK) { s_h = nullptr; s_startErr = esp_err_to_name(he); return false; }
   static const httpd_uri_t U[] = {
     {"/api/auth",     HTTP_GET,  hAuth,     nullptr, false, false, nullptr},
     {"/api/login",    HTTP_POST, hLogin,    nullptr, false, false, nullptr},

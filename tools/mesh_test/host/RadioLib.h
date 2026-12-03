@@ -23,6 +23,7 @@
 #define RADIOLIB_SX126X_IRQ_RX_DONE 0x0002
 #define RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED 0x0004
 #define RADIOLIB_SX126X_IRQ_HEADER_VALID 0x0010
+#define RADIOLIB_SX126X_IRQ_CAD_DONE 0x0080
 #define RADIOLIB_SX126X_STANDBY_XOSC 1
 #define RADIOLIB_SX126X_SYNC_WORD_PRIVATE 0x12
 #define RADIOLIB_SX126X_RC64K_CALIB_ERR 1
@@ -33,6 +34,21 @@
 #define RADIOLIB_SX126X_XOSC_START_ERR 32
 #define RADIOLIB_SX126X_PLL_LOCK_ERR 64
 #define RADIOLIB_SX126X_PA_RAMP_ERR 256
+// the channel activity check (the LoRa scanner)
+#define RADIOLIB_LORA_DETECTED (-702)
+#define RADIOLIB_CHANNEL_FREE (-703)
+#define RADIOLIB_SX126X_CAD_ON_2_SYMB 0x01
+#define RADIOLIB_SX126X_CAD_ON_4_SYMB 0x02
+#define RADIOLIB_SX126X_CAD_GOTO_STDBY 0x00
+#define RADIOLIB_SX126X_CAD_PARAM_DEFAULT 0xFF
+#define RADIOLIB_SX126X_RX_TIMEOUT_INF 0xFFFFFF
+enum { RADIOLIB_IRQ_TX_DONE = 0, RADIOLIB_IRQ_RX_DONE = 1, RADIOLIB_IRQ_PREAMBLE_DETECTED = 2 };
+#define RADIOLIB_IRQ_RX_DEFAULT_FLAGS 0x3E
+#define RADIOLIB_IRQ_CAD_DEFAULT_FLAGS 0x180
+#define RADIOLIB_IRQ_CAD_DEFAULT_MASK 0x180
+typedef uint32_t RadioLibIrqFlags_t;
+struct CADScanConfig_t { uint8_t symNum, detPeak, detMin, exitMode; uint32_t timeout; RadioLibIrqFlags_t irqFlags, irqMask; };
+union ChannelScanConfig_t { CADScanConfig_t cad; };
 enum RadioModeType_t { RADIOLIB_RADIO_MODE_NONE, RADIOLIB_RADIO_MODE_STANDBY, RADIOLIB_RADIO_MODE_RX, RADIOLIB_RADIO_MODE_TX };
 struct RadioModeConfig_t {};
 class SPIClass;
@@ -60,6 +76,10 @@ class SX126x {
   float getRSSI(bool = true) { return g_airRssi; }
   float getSNR() { return g_airSnr; }
   int16_t startReceive() { return 0; }
+  template <class... A> int16_t startReceive(A...) { return 0; }
+  int16_t startChannelScan(const ChannelScanConfig_t&) { return 0; }
+  int16_t getChannelScanResult() { return RADIOLIB_CHANNEL_FREE; }
+  template <class... A> int16_t invertIQ(A...) { return 0; }
   template <class... A> int16_t begin(A...) { return 0; }
   template <class... A> int16_t beginFSK(A...) { return 0; }
   template <class... A> int16_t setFrequency(A...) { return 0; }
@@ -70,6 +90,7 @@ class SX126x {
   template <class... A> void setPacketReceivedAction(A...) {}
   template <class... A> int16_t sleep(A...) { return 0; }
   template <class... A> int16_t standby(A...) { return 0; }
+  int16_t clearIrqFlags(uint32_t) { return 0; }
   template <class... A> int16_t setBandwidth(A...) { return 0; }
   template <class... A> int16_t setSpreadingFactor(A...) { return 0; }
   template <class... A> int16_t setCodingRate(A...) { return 0; }

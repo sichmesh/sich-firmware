@@ -54,7 +54,8 @@ void compose() {
   char b[80];
   if (st == phonelink::WAITING) {
     uint32_t left = phonelink::offInMs();
-    snprintf(b, sizeof(b), "%s %u:%02u", L("turns off in", "вимкнеться за"), (unsigned)(left / 60000), (unsigned)(left / 1000 % 60));
+    if (phonelink::hasBond()) snprintf(b, sizeof(b), "%s", L("waiting for the paired phone", "чекає на спарений телефон"));
+    else snprintf(b, sizeof(b), "%s %u:%02u", L("turns off in", "вимкнеться за"), (unsigned)(left / 60000), (unsigned)(left / 1000 % 60));
     txt(L("the phone sees it as", "телефон бачить його як"), 160, y - 14, fS, DIM, 0);
     txt(wifinet::apSsid(), 160, y + 6, fL, AC, 0);
     txt(b, 160, y + 24, fS, FG, 0);

@@ -29,6 +29,7 @@ void forget();                      // clear saved creds + disconnect
 // apStart / apStop bring the C6 radio up or down: they can take seconds, so call
 // them from a task, never from the UI loop.
 bool apStart();                     // AP "SICH-xxxxxx" (WPA2, own password) + STA if enabled
+const char* apError();              // why the last apStart() failed (the step + internal RAM), "" = it did not
 void apStop();
 bool apActive();
 bool portalActive();                // = apActive() (older name, used by the dev tools)

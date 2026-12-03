@@ -140,8 +140,13 @@ void note(const char* m) { snprintf(s_msg, sizeof(s_msg), "%s", m); s_msgT = mil
 
 void tick() {
   if (s_state == STARTING && s_apDone) {
-    if (!s_apReady) { s_state = FAILED; s_why = "Wi-Fi hotspot did not start"; }
-    else if (!websrv::start()) { s_state = FAILED; s_why = "web server did not start"; }
+    if (!s_apReady) { s_state = FAILED; s_why = wifinet::apError()[0] ? wifinet::apError() : "Wi-Fi hotspot did not start"; }
+    else if (!websrv::start()) {
+      static char w[64];                                            // with the internal RAM then: read off the screen
+      snprintf(w, sizeof(w), "web server: %s \xC2\xB7 RAM %uK/%uK", websrv::startError(), (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+               (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
+      s_state = FAILED; s_why = w;
+    }
     else s_state = ON;
     if (!s_want) setOn(false);          // turned off while it was starting: take it down again
   }
@@ -165,7 +170,8 @@ void tick() {
       websrv::event(ev);
     }
   }
-  // a sich-web.pkg copied to the card is installed by itself
+  // a sich-web.pkg copied to the card is installed by itself (Heltec V4: no web panel, nothing to keep in step)
+#ifndef SICH_HELTEC_V4
   if ((int32_t)(millis() - s_nextSd) >= 0) {
     s_nextSd = millis() + 10000;
     if (sdcard::state() == sdcard::MOUNTED && sec::ready() && !websrv::transferring()) {
@@ -184,6 +190,7 @@ void tick() {
       if (r == webpkg::OK) buzzer::confirm(); else buzzer::error();
     }
   }
+#endif
   // web Wi-Fi scan
   if (s_scan == 1) {
     int n = WiFi.scanComplete();
@@ -225,6 +232,18 @@ void putStatus(JsonDocument& d) {
   n["heap"] = ESP.getFreeHeap(); n["psram"] = ESP.getFreePsram(); n["psramTotal"] = ESP.getPsramSize();
   n["key"] = sec::ready(); n["ks"] = (int)ks::state(); n["chip"] = ks::chipBound(); n["pin"] = ks::pinSet();
   n["lang"] = os::g_ua ? "uk" : "en";
+  n["board"] = fwupd::variant();                // "s3" / "heltec-v4"
+  {                                             // what this board has: the app hides the rest
+    JsonObject hw = d["hw"].to<JsonObject>();
+#ifdef SICH_HELTEC_V4
+    const bool full = false;
+#else
+    const bool full = true;
+#endif
+    hw["screen"] = full ? "lcd" : "oled"; hw["map"] = full; hw["air"] = full; hw["ew"] = full; hw["voice"] = full;
+    hw["wifi"] = full; hw["gps"] = full; hw["web"] = full; hw["sound"] = full;
+    hw["sd"] = sdcard::state() == sdcard::MOUNTED && !sdcard::internal();   // a card in (else the internal flash)
+  }
   if (fwupd::probation()) n["fwCheck"] = fwupd::probationLeftMs() / 1000;
   if (websrv::transferring()) { JsonObject x = d["xfer"].to<JsonObject>(); x["what"] = websrv::transferWhat(); x["pct"] = websrv::transferPct(); }
 
@@ -370,14 +389,15 @@ int setDevice(const char* body, String& out) {
 // ---------------------------------------------------------------- RADIO
 void putParams(JsonObject o, const mesh::Params& p) {
   o["freq"] = p.freq; o["bw"] = p.bw; o["sf"] = p.sf; o["cr"] = p.cr;
-  o["sync"] = p.sync; o["txOut"] = p.txp + mesh::PA_GAIN_DB; o["relay"] = p.relay;
+  o["sync"] = p.sync; o["txOut"] = mesh::outOf(p.txp); o["relay"] = p.relay;
 }
 void putRadio(JsonDocument& d) {
   d["on"] = mesh::isEnabled(); d["ok"] = mesh::radioOk(); d["paused"] = mesh::paused(); d["has868"] = mesh::has868();
   putParams(d["cur"].to<JsonObject>(), mesh::params());
   putParams(d["net"].to<JsonObject>(), mesh::defaults());   // the SICH network's own settings
-  d["paGain"] = mesh::PA_GAIN_DB; d["txMin"] = -9 + mesh::PA_GAIN_DB;
-  { int mx = mesh::txOutMax(); d["txMax"] = mx == -128 ? -9 + mesh::PA_GAIN_DB : mx; }       // the legal cap on this channel
+  d["paGain"] = mesh::paGain(mesh::txPower()); d["txMin"] = mesh::outOf(mesh::CHIP_MIN);
+  { int mx = mesh::txOutMax(); d["txMax"] = mx == -128 ? mesh::outOf(mesh::CHIP_MIN) : mx; }       // the legal cap on this channel
+  d["pa"] = mesh::femName();
   d["region"] = mesh::region(); d["antGain"] = mesh::antGain10() / 10.0f;
   JsonArray rg = d["regions"].to<JsonArray>(); for (int i = 0; i < mesh::regionCount(); i++) rg.add(mesh::regionName(i));
   d["noDuty"] = mesh::region() == mesh::REG_FREE;
@@ -408,10 +428,10 @@ bool readParams(JsonVariantConst in, mesh::Params& p, String& out) {
   if (!in["cr"].isNull()) { int v = in["cr"].as<int>(); if (!in["cr"].is<int>() || v < 5 || v > 8) { bad(out, "cr", "5-8 (4/5 .. 4/8)"); return false; } p.cr = v; }
   if (!in["txOut"].isNull()) {
     int v = in["txOut"].as<int>();
-    if (!in["txOut"].is<int>() || v < -9 + mesh::PA_GAIN_DB || v > 22 + mesh::PA_GAIN_DB) { bad(out, "txOut", "out of the module range"); return false; }
-    int cap = mesh::txChipMax(p.freq, p.bw);
-    if (cap != -128 && v - mesh::PA_GAIN_DB > cap) { bad(out, "txOut", (String("above the legal limit here: ") + (cap + mesh::PA_GAIN_DB) + " dBm").c_str()); return false; }
-    p.txp = v - mesh::PA_GAIN_DB;
+    if (!in["txOut"].is<int>() || v < mesh::outOf(mesh::CHIP_MIN) || v > mesh::outOf(mesh::CHIP_MAX)) { bad(out, "txOut", "out of the module range"); return false; }
+    int cap = mesh::txChipMax(p.freq, p.bw), chip = mesh::chipOf(v);
+    if (cap != -128 && chip > cap) { bad(out, "txOut", (String("above the legal limit here: ") + mesh::outOf(cap) + " dBm").c_str()); return false; }
+    p.txp = chip;
   }
   if (!in["relay"].isNull()) {
     if (!in["relay"].is<bool>()) { bad(out, "relay", "true / false expected"); return false; }
@@ -520,6 +540,7 @@ bool qval(const char* q, const char* key, char* out, int n) {
 uint32_t peerOf(const char* s) {
   if (!s || !*s) return 0;
   if (!strcmp(s, "all")) return chat::ALL;
+  if (!strcmp(s, "open")) return mesh::OPEN_CH;
   if (s[0] != '!' || strlen(s) != 9) return 0;
   for (int i = 1; i < 9; i++) if (!isxdigit((uint8_t)s[i])) return 0;
   uint32_t v = strtoul(s + 1, nullptr, 16);
@@ -527,6 +548,7 @@ uint32_t peerOf(const char* s) {
 }
 void peerStr(uint32_t p, char* o) {
   if (p == chat::ALL) strcpy(o, "all");
+  else if (p == mesh::OPEN_CH) strcpy(o, "open");
   else snprintf(o, 12, "!%08x", (unsigned)p);
 }
 
@@ -549,12 +571,14 @@ void putChats(JsonDocument& d) {
     chat::Conv c; if (!chat::conv(i, c)) continue;
     JsonObject o = a.add<JsonObject>();
     char ps[12]; peerStr(c.peer, ps); o["peer"] = ps;
-    char nm[40]; chat::peerName(c.peer, nm, sizeof(nm)); o["name"] = nm;
+    o["type"] = c.peer == chat::ALL ? "net" : c.peer == mesh::OPEN_CH ? "open" : "dm";
+    char nm[48]; chat::peerName(c.peer, nm, sizeof(nm)); o["name"] = nm;
     o["ts"] = c.lastTs; o["unread"] = c.unread; o["count"] = c.count; o["mine"] = c.lastMine;
     o["kind"] = c.lastKind; o["dur"] = c.lastDurMs; o["preview"] = c.preview;
   }
   d["unread"] = chat::unread();
   d["rev"] = chat::changed();
+  d["founder"] = mid::founder();                                  // our network: created here or joined
   time_t now = time(nullptr); if (now > 1600000000) d["now"] = (uint32_t)now;
 }
 void putEntry(JsonObject o, const chat::Entry& e, int idx) {
@@ -571,12 +595,13 @@ void putEntry(JsonObject o, const chat::Entry& e, int idx) {
 int putThread(const char* q, String& out) {
   char ps[16], bs[12]; qval(q, "peer", ps, sizeof(ps)); qval(q, "before", bs, sizeof(bs));
   uint32_t peer = peerOf(ps);
-  if (!peer) return bad(out, "peer", "all or !xxxxxxxx");
+  if (!peer) return bad(out, "peer", "all, open or !xxxxxxxx");
   int n = chat::count(peer), end = bs[0] ? atoi(bs) : n;
   if (end < 0) end = 0; if (end > n) end = n;
   int start = end > 40 ? end - 40 : 0;
   JsonDocument d;
-  peerStr(peer, ps); d["peer"] = ps; char nm[40];                // normalised (lower case) chat::peerName(peer, nm, sizeof(nm)); d["name"] = nm;
+  peerStr(peer, ps); d["peer"] = ps;                             // normalised (lower case)
+  char nm[48]; chat::peerName(peer, nm, sizeof(nm)); d["name"] = nm;
   d["count"] = n; d["start"] = start; d["rev"] = chat::changed(); d["maxBytes"] = mesh::MAX_TEXT;
   if (peer != chat::ALL) { mesh::NodeInfo ni; if (mesh::nodeFind(peer, ni)) { d["heardAgo"] = ni.ageMs / 1000; d["rssi"] = ni.rssi; } }
   JsonArray a = d["msgs"].to<JsonArray>();
@@ -883,7 +908,9 @@ void chatText(String& o) {
   for (int i = 0; i < chat::convCount(); i++) {
     chat::Conv cv; if (!chat::conv(i, cv)) continue;
     o += "\n== ";
-    if (cv.peer == chat::ALL) o += "# ALL"; else { chat::peerName(cv.peer, nm, sizeof(nm)); o += nm; snprintf(t, sizeof(t), " (!%08x)", (unsigned)cv.peer); o += t; }
+    chat::peerName(cv.peer, nm, sizeof(nm)); o += nm;
+    if (cv.peer == chat::ALL) o += " (channel)";
+    else if (cv.peer != mesh::OPEN_CH) { snprintf(t, sizeof(t), " (!%08x)", (unsigned)cv.peer); o += t; }
     o += " ==\n";
     int k = chat::count(cv.peer);
     for (int j = 0; j < k; j++) {
@@ -993,6 +1020,17 @@ void putDiag(JsonDocument& d) {
     JsonObject o = a.add<JsonObject>(); o["k"] = k; o["model"] = model; o["state"] = state; o["ok"] = ok;
   };
   char s[32];
+#ifdef SICH_HELTEC_V4
+  part("mcu", "ESP32-S3R2", "ok", true);
+  part("display", "SSD1315 0.96\" 128x64", "ok", true);
+  snprintf(s, sizeof(s), "SX1262 + %s", mesh::femName());
+  part("lora868", s, !mesh::has868() ? "missing" : (mesh::radioOk() ? "onair" : "off"), mesh::has868());
+  {
+    const bool sd = sdcard::state() == sdcard::MOUNTED && !sdcard::internal();
+    if (sd) snprintf(s, sizeof(s), "%.1f GB", sdcard::totalBytes() / 1e9); else snprintf(s, sizeof(s), "missing");
+    part("sd", "SPI, CS 48 / MOSI 47 / SCK 33 / MISO 34", s, sd);
+  }
+#else
   part("mcu", "ESP32-S3 N16R8", "ok", true);
   part("display", "ST7789V 2\" 320x240", "ok", true);
   part("lora868", "E22-900M30S SX1262", !mesh::has868() ? "missing" : (mesh::radioOk() ? "onair" : "off"), mesh::has868());
@@ -1008,6 +1046,7 @@ void putDiag(JsonDocument& d) {
   if (sd) snprintf(s, sizeof(s), "%.1f GB%s", sdcard::totalBytes() / 1e9, sdcard::internal() ? " flash" : ""); else snprintf(s, sizeof(s), "missing");
   part("sd", "SPI, CS = GPIO0", s, sd);
   d["i2c"] = compass::i2cScan();
+#endif
   d["lastRestart"] = g_lastCrash;                               // "" = a normal start
   d["reset"] = (int)esp_reset_reason();
   if (g_dump1[0]) { JsonObject o = d["dump"].to<JsonObject>(); o["where"] = g_dump1; o["trace"] = g_dump2; }
@@ -1216,12 +1255,130 @@ int netPost(const char* op, const char* body, String& out) {
   JsonDocument d; putNet(d); serializeJson(d, out); return 200;
 }
 
+// ---------------------------------------------------------------- THE AIR: the LoRa scanner (scan.h)
+//  POST scan.on {bands: 1 = 868, 2 = 433, 3 = both (none: as last time); view: "nodes" | "heard" | "chans"}: runs the
+//       device on these bands until scan.off (or OFF on its screen), the phone asleep or not; gets the summary and
+//       one list. On 868 the mesh pauses meanwhile.
+//  POST scan.off, scan.focus {band, t} (t -1 = walk all channels), scan.clear
+//  GET  scan?view=...: the same, without turning anything on. Nothing of a message's text is ever given.
+const char* scanKind(const scan::Node& n) {
+  switch (n.kind) {
+    case foreign::K_MC_CHAT: return "chat"; case foreign::K_MC_REPEATER: return "repeater";
+    case foreign::K_MC_ROOM: return "room"; case foreign::K_MC_SENSOR: return "sensor";
+    case foreign::K_LW_JOIN: return "join"; case foreign::K_LW_UP: return "device"; case foreign::K_LW_DOWN: return "gateway";
+  }
+  if (n.proto != foreign::P_MESHTASTIC) return "";
+  return n.defaultKey ? "public" : (n.direct ? "direct" : "private");
+}
+void scanChanText(int band, int t, char* o, int n) {
+  const scan::Target& tg = scan::target(band, t);
+  if (tg.proto == foreign::P_LORAWAN) { snprintf(o, n, "%s", tg.label); return; }
+  char f[16]; snprintf(f, sizeof(f), "%.4f", tg.freq); int k = strlen(f); while (k > 0 && f[k - 1] == '0') f[--k] = 0;
+  snprintf(o, n, "%s \xC2\xB7 %s", tg.label, f);
+}
+void scanId(uint8_t proto, uint8_t kind, uint32_t id, uint64_t eui, char* o, int n) {
+  if (proto == foreign::P_MESHTASTIC) snprintf(o, n, "!%08lx", (unsigned long)id);
+  else if (proto == foreign::P_LORAWAN && kind == foreign::K_LW_JOIN) snprintf(o, n, "%016llX", (unsigned long long)eui);
+  else snprintf(o, n, "%08lX", (unsigned long)id);
+}
+void putScan(JsonDocument& d, const char* view) {
+  uint32_t now = millis();
+  d["has868"] = mesh::has868(); d["has433"] = mesh::has433();
+  d["on868"] = scan::on(scan::B868); d["on433"] = scan::on(scan::B433);
+  d["bands"] = os::scanui::s_bands;                   // what the scanner runs on (0: off; an SOS may hold 868 back)
+  d["focus868"] = scan::focus(scan::B868); d["focus433"] = scan::focus(scan::B433);
+  d["sweeps868"] = scan::sweeps(scan::B868); d["sweeps433"] = scan::sweeps(scan::B433);
+  d["nodeN"] = scan::nodeCount(); d["heardN"] = scan::heardCount();
+  d["view"] = view;
+  char b[48];
+  if (!strcmp(view, "heard")) {
+    JsonArray a = d["heard"].to<JsonArray>();
+    for (int i = 0; i < scan::heardCount(); i++) {
+      scan::Heard h; if (!scan::heard(i, h)) continue;
+      JsonObject o = a.add<JsonObject>();
+      o["p"] = foreign::protoTag(h.f.proto);
+      if (h.f.proto != foreign::P_LORA && (h.f.id || h.f.eui)) {
+        scanId(h.f.proto, h.f.kind, h.f.id, h.f.eui, b, sizeof(b)); o["id"] = b;
+        scan::Node nd; if (h.f.id && scan::nodeById(h.f.proto, h.f.id, nd) && nd.name[0]) o["name"] = nd.name;
+      }
+      const char* w = foreign::whatName(h.f, false); if (w) o["what"] = w;
+      scanChanText(h.band, h.target, b, sizeof(b)); o["ch"] = b;
+      o["rssi"] = h.rssi; o["snr"] = h.snr; o["len"] = h.len; o["age"] = (now - h.ms) / 1000;
+    }
+  } else if (!strcmp(view, "chans")) {
+    JsonArray a = d["chans"].to<JsonArray>();
+    for (int band = 0; band < scan::BAND_N; band++)
+      for (int t = 0; t < scan::targetCount(band); t++) {
+        const scan::Target& tg = scan::target(band, t);
+        scan::Activity ac = scan::activity(band, t);
+        JsonObject o = a.add<JsonObject>();
+        o["b"] = band; o["t"] = t; o["label"] = tg.label; o["f"] = tg.freq; o["bw"] = tg.bw; o["sf"] = tg.sf;
+        o["cad"] = ac.cad; o["pkts"] = ac.pkts;
+        if (ac.pkts) o["rssi"] = ac.rssi;
+        if (ac.lastMs) o["age"] = (now - ac.lastMs) / 1000;
+        if (scan::focus(band) == t) o["focus"] = true;
+      }
+  } else {
+    JsonArray a = d["nodes"].to<JsonArray>();
+    static scan::Node (&ns)[scan::MAX_NODES] = psArray<scan::Node, scan::MAX_NODES>();
+    int nn = scan::nodes(ns, scan::MAX_NODES);
+    for (int i = 0; i < nn; i++) {
+      const scan::Node& nd = ns[i];
+      JsonObject o = a.add<JsonObject>();
+      o["p"] = foreign::protoTag(nd.proto);
+      scanId(nd.proto, nd.kind, nd.id, nd.eui, b, sizeof(b)); o["id"] = b;
+      if (nd.name[0]) o["name"] = nd.name;
+      if (nd.shortName[0]) o["short"] = nd.shortName;
+      const char* k = scanKind(nd); if (k[0]) o["kind"] = k;
+      if (nd.hasPos) { JsonArray ps = o["pos"].to<JsonArray>(); ps.add(nd.latE7 / 1e7); ps.add(nd.lonE7 / 1e7); }
+      o["rssi"] = nd.rssi; o["snr"] = nd.snr;
+      if (nd.hops >= 0) o["hops"] = nd.hops;
+      o["n"] = nd.count; o["age"] = (now - nd.lastMs) / 1000;
+      scanChanText(nd.band, nd.target, b, sizeof(b)); o["ch"] = b;
+      if (nd.proto == foreign::P_MESHTASTIC) o["hash"] = nd.chHash;
+    }
+  }
+}
+const char* scanView(const char* v) { return v && (!strcmp(v, "heard") || !strcmp(v, "chans")) ? v : "nodes"; }
+int scanOp(const char* op, const char* body, String& out) {
+  JsonDocument d;
+  if (!strcmp(op, "scan")) {                          // GET: the query string
+    const char* v = strstr(body, "view=heard") ? "heard" : (strstr(body, "view=chans") ? "chans" : "nodes");
+    putScan(d, v); serializeJson(d, out); return 200;
+  }
+  JsonDocument in; if (body[0] && deserializeJson(in, body)) return bad(out, "", "bad json");
+  if (!strcmp(op, "scan.on")) {
+    int bands = in["bands"] | os::scanui::s_last;          // none given: the bands it ran on last
+    if (bands < 1 || bands > 3) return bad(out, "bands", "1, 2 or 3 expected");
+    os::scanui::start(bands);
+  } else if (!strcmp(op, "scan.off")) {
+    os::scanui::stop();
+  } else if (!strcmp(op, "scan.focus")) {
+    int band = in["band"] | -1, t = in["t"] | -2;
+    if (band < 0 || band >= scan::BAND_N) return bad(out, "band", "0 (868) or 1 (433) expected");
+    if (t < -1 || t >= scan::targetCount(band)) return bad(out, "t", "a channel number or -1 expected");
+    scan::setFocus(band, t);
+  } else if (!strcmp(op, "scan.clear")) {
+    scan::clear();
+  } else return bad(out, "op", "unknown");
+  putScan(d, scanView(in["view"] | "nodes")); serializeJson(d, out); return 200;
+}
+
 int api(const char* op, const char* body, String& out) {
   JsonDocument d;
   if (ks::locked()) {                                   // keystore.h: nothing personal before the PIN
     if (!strcmp(op, "status")) { d["locked"] = true; d["ks"] = (int)ks::state(); serializeJson(d, out); return 200; }
     d["error"] = "locked: enter the PIN on the device"; serializeJson(d, out); return 423;
   }
+#ifdef SICH_HELTEC_V4
+  // what this board has no hardware for (status "hw" tells the app): a clear answer instead of half-working
+  // (Wi-Fi would start next to Bluetooth in the little internal RAM; no map, compass, speaker or second radio)
+  if (!strncmp(op, "wifi.", 5) || !strcmp(op, "scan.on") || !strcmp(op, "map") || !strcmp(op, "map.profile") || !strcmp(op, "files.use") ||
+      !strcmp(op, "nav.cal") || !strcmp(op, "compass.retry") || !strcmp(op, "voice.play")) {
+    d["error"] = "not on this board (Heltec V4)"; serializeJson(d, out); return 404;
+  }
+#endif
+  if (!strcmp(op, "scan") || !strncmp(op, "scan.", 5)) return scanOp(op, body, out);
   if (!strcmp(op, "orlyk")) { putOrlyk(d); serializeJson(d, out); return 200; }
   if (!strcmp(op, "orlyk.msgs")) return putOrlykMsgs(body, out);
   if (!strncmp(op, "orlyk.", 6)) return orlykPost(op, body, out);
@@ -1312,18 +1469,26 @@ int api(const char* op, const char* body, String& out) {
     JsonDocument in; if (deserializeJson(in, body)) return bad(out, "", "bad json");
     uint32_t peer = peerOf(in["peer"] | "");
     const char* t = in["text"] | "";
-    if (!peer) return bad(out, "peer", "all or !xxxxxxxx");
+    if (!peer) return bad(out, "peer", "all, open or !xxxxxxxx");
     if (!t[0]) return bad(out, "text", "empty");
     if ((int)strlen(t) > mesh::MAX_TEXT) return bad(out, "text", "too long for one LoRa message");
+    if (peer == mesh::OPEN_CH) return bad(out, "peer", "the open network is receive only");
     if (!chat::sendText(peer, t)) return bad(out, "", "the chat queue is full");
     chat::markRead(peer);
     standby::poke();
     d["ok"] = true; d["rev"] = chat::changed(); serializeJson(d, out); return 200;
   }
+  if (!strcmp(op, "chat.delete")) {                             // a personal chat goes away; a channel keeps, emptied
+    JsonDocument in; deserializeJson(in, body);
+    uint32_t peer = peerOf(in["peer"] | "");
+    if (!peer) return bad(out, "peer", "all, open or !xxxxxxxx");
+    d["removed"] = chat::clearConv(peer); drawFrame();
+    d["ok"] = true; d["rev"] = chat::changed(); serializeJson(d, out); return 200;
+  }
   if (!strcmp(op, "chat.read")) {
     JsonDocument in; deserializeJson(in, body);
     uint32_t peer = peerOf(in["peer"] | "");
-    if (!peer) return bad(out, "peer", "all or !xxxxxxxx");
+    if (!peer) return bad(out, "peer", "all, open or !xxxxxxxx");
     chat::markRead(peer); drawFrame();
     d["unread"] = chat::unread(); serializeJson(d, out); return 200;
   }

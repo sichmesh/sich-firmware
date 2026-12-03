@@ -222,6 +222,7 @@ bool begin() {
   s_mtx = xSemaphoreCreateMutex();
   if (pin::GPS_PWR >= 0) { pinMode(pin::GPS_PWR, OUTPUT); digitalWrite(pin::GPS_PWR, LOW); }
   loadSettings();
+  if (pin::GPS_RX < 0 || pin::GPS_TX < 0) { Serial.println("GPS: none on this board"); return false; }   // the settings only (time zone)
   s_dumpBuf = (uint8_t*)heap_caps_malloc(m10::Ctl::DB_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   s_ctl.attach(&s_io, s_dumpBuf, s_dumpBuf ? m10::Ctl::DB_MAX : 0);
   taskInPsram(gpsTask, "gps", 6144, nullptr, 1, nullptr, 0);   // stack in PSRAM: UART only, its files go through tick()
@@ -235,6 +236,7 @@ bool begin() {
 }
 
 bool setEnabled(bool on) {
+  if (pin::GPS_RX < 0 || pin::GPS_TX < 0) return false;   // no GPS on this board: nothing to turn on (or to show as searching)
   s_want = on;
   if (on) {
     if (!s_active) {
@@ -257,25 +259,31 @@ void tick() {
 }
 
 bool hasFix() {
+  if (!s_mtx) return false;                              // begin() not run yet
   xSemaphoreTake(s_mtx, portMAX_DELAY); bool f = s_snap.fix; xSemaphoreGive(s_mtx); return f;
 }
 int sats() {
+  if (!s_mtx) return 0;
   xSemaphoreTake(s_mtx, portMAX_DELAY); int s = s_snap.sats; xSemaphoreGive(s_mtx); return s;
 }
 void sky(nmeasky::Sky& out) {
-  if (!s_active) { out.n = 0; out.fix = 0; out.hdop = 0; return; }
+  if (!s_active || !s_mtx) { out.n = 0; out.fix = 0; out.hdop = 0; return; }
   xSemaphoreTake(s_mtx, portMAX_DELAY); out = s_sky; xSemaphoreGive(s_mtx);
 }
 double lat() {
+  if (!s_mtx) return 0;
   xSemaphoreTake(s_mtx, portMAX_DELAY); double v = s_snap.lat; xSemaphoreGive(s_mtx); return v;
 }
 double lon() {
+  if (!s_mtx) return 0;
   xSemaphoreTake(s_mtx, portMAX_DELAY); double v = s_snap.lon; xSemaphoreGive(s_mtx); return v;
 }
 double altM() {
+  if (!s_mtx) return 0;
   xSemaphoreTake(s_mtx, portMAX_DELAY); double v = s_snap.alt; xSemaphoreGive(s_mtx); return v;
 }
 double speedKmh() {
+  if (!s_mtx) return 0;
   xSemaphoreTake(s_mtx, portMAX_DELAY); double v = s_snap.spd; xSemaphoreGive(s_mtx); return v;
 }
 

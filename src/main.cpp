@@ -39,6 +39,7 @@ extern char g_dump1[64], g_dump2[64];   // the core dump of the last crash: task
 #include "devtools.h"
 #include "sos.h"
 #include "ew.h"
+#include "scan.h"
 #include "seccore.h"
 #include "keystore.h"
 #include "meshid.h"
@@ -98,7 +99,7 @@ bool readLongPress() { return mcpx::takeLong(); }  // long press = BACK
 enum Screen { SCR_MAIN, SCR_MESSAGES, SCR_SETTINGS, SCR_LORA, SCR_LOCATION, SCR_GPS, SCR_COMPASS, SCR_TIME, SCR_VOICE,
               SCR_WIFI, SCR_WIFI_SCAN, SCR_WIFI_PASS,
               SCR_DEVINFO, SCR_COMPONENTS, SCR_FIRMWARE, SCR_NODES,
-              SCR_SD, SCR_SD_CONFIRM, SCR_MAP, SCR_RADAR, SCR_RADIO, SCR_AUDIO,
+              SCR_SD, SCR_SD_CONFIRM, SCR_MAP, SCR_RADAR, SCR_RADIO, SCR_AUDIO, SCR_SCAN,
               SCR_MENU, SCR_SCREEN, SCR_ABOUT, SCR_SOS, SCR_EW, SCR_CHATS, SCR_PICK, SCR_THREAD, SCR_NODE, SCR_NAME,
               SCR_MAPXY, SCR_MAPSEND,
               SCR_DEVUNLOCK, SCR_DEV, SCR_SNIF, SCR_LINK, SCR_DWIFI, SCR_DBLE, SCR_SURVEY, SCR_WEB, SCR_NET, SCR_BT,
@@ -266,7 +267,7 @@ void composeWifiPass() {
 
 // back to the menu / the settings list with that row selected
 void toMenu(int i)     { g_screen = SCR_MENU; os::menu::mSel = i; os::menu::clampOff(); drawFrame(); }
-void toSettings(int i) { g_screen = SCR_SETTINGS; g_sel = i; drawFrame(); }
+void toSettings(int i) { g_screen = SCR_SETTINGS; os::settings::goTo(i); os::settings::clampOff(); drawFrame(); }
 void openThread(uint32_t peer, bool typing);
 void openMapNode(uint32_t id);
 void openMapPoint(double lat, double lon, int ret);
@@ -278,7 +279,8 @@ int batteryCached();
 #include "ui_sos.inc"             // SOS: send / cancel, heard from others
 #include "ui_oled.inc"            // the small 128x32 status screen on I2C
 #include "ui_ew.inc"              // EW: jamming monitor, waterfall, log
-#include "ui_nav.inc"             // NAVIGATION (compass / location / radar), LORA monitor, all messages, mic test, device
+#include "ui_nav.inc"             // NAVIGATION (compass / location), RADAR, LORA monitor, all messages, mic test, device
+#include "ui_scan.inc"            // THE AIR > LORA SCANNER: the other networks
 #include "join.h"
 #include "web_api.inc"            // SICH WEB: on / off, what the browser panel reads and changes
 #include "ui_bt.inc"              // SETTINGS > BLUETOOTH: the SICH Mesh phone app
@@ -486,8 +488,9 @@ void drawFrame() {
     case SCR_MAIN:     os::home::compose(); present(); return;
     case SCR_MENU:     os::menu::compose(); present(); return;
     case SCR_COMPASS:
-    case SCR_LOCATION:
-    case SCR_RADAR:    os::nav::compose(); present(); return;
+    case SCR_LOCATION: os::nav::compose(); present(); return;
+    case SCR_RADAR:    os::nav::radarCompose(); present(); return;
+    case SCR_SCAN:     os::scanui::compose(); present(); return;
     case SCR_RADIO:    os::lora::compose(); present(); return;
     case SCR_MESSAGES: os::feed::compose(); present(); return;
     case SCR_VOICE:    os::vtest::compose(); present(); return;
@@ -633,6 +636,7 @@ void mapSendTo(uint32_t peer) {
 
 // after the thread took a press / a key: a chosen POINT opens the map, else redraw
 void threadAfter() {
+  if (os::thread::s_gone) { os::thread::s_gone = false; os::chats::nav.sel = 0; g_screen = SCR_CHATS; drawFrame(); return; }   // deleted
   if (os::thread::s_openPt) { os::thread::s_openPt = false; openMapPoint(os::thread::s_ptLa, os::thread::s_ptLo, SCR_THREAD); return; }
   drawFrame();
 }
@@ -640,7 +644,9 @@ void threadAfter() {
 void handlePress() {
   if (g_screen == SCR_SCREEN) { os::screenset::press(); drawFrame(); return; }
   if (g_screen == SCR_AUDIO)  { if (os::soundset::press()) { os::vtest::open(); g_screen = SCR_VOICE; } drawFrame(); return; }
-  if (g_screen == SCR_COMPASS || g_screen == SCR_LOCATION || g_screen == SCR_RADAR) { os::nav::press(); drawFrame(); return; }
+  if (g_screen == SCR_COMPASS || g_screen == SCR_LOCATION) { os::nav::press(); drawFrame(); return; }
+  if (g_screen == SCR_RADAR)  { os::nav::radarPress(); drawFrame(); return; }
+  if (g_screen == SCR_SCAN)   { os::scanui::press(); drawFrame(); return; }
   if (g_screen == SCR_RADIO)  { g_screen = SCR_LORA; g_sel = 0; g_loraEdit = -1; drawFrame(); return; }
   if (g_screen == SCR_MESSAGES) return;
   if (g_screen == SCR_VOICE)  { vtestRun(); return; }
@@ -655,7 +661,7 @@ void handlePress() {
   if (g_screen == SCR_WEB) { os::webui::press(); drawFrame(); return; }
   if (g_screen == SCR_NET) { os::net::press(); drawFrame(); return; }
   if (g_screen == SCR_BT) { os::btui::press(); drawFrame(); return; }
-  if (g_screen == SCR_SEC) { os::secui::press(); if (os::secui::firstDone()) g_screen = SCR_MAIN; drawFrame(); return; }
+  if (g_screen == SCR_SEC) { os::secui::press(); drawFrame(); return; }
   if (g_screen == SCR_GRP) { os::grpui::press(); drawFrame(); return; }
   if (g_screen == SCR_EW) { os::ewui::press(); drawFrame(); return; }
   if (g_screen == SCR_MAIN) { g_screen = SCR_MENU; os::menu::clampOff(); drawFrame(); return; }
@@ -710,15 +716,23 @@ void handlePress() {
       case M_NODES: os::nodesui::open(); g_screen = SCR_NODES; g_scrollY = 0; drawFrame(); break;
       case M_SOS:   os::sosui::open(); g_screen = SCR_SOS; drawFrame(); break;
       case M_EW:    os::ewui::open(); g_screen = SCR_EW; drawFrame(); break;
-      case M_LORA:  os::lora::open(); g_screen = SCR_RADIO; drawFrame(); break;
-      case M_SETTINGS: g_screen = SCR_SETTINGS; g_sel = 0; os::settings::sOff = 0; drawFrame(); break;
+      case M_SCAN:  os::scanui::open(); g_screen = SCR_SCAN; drawFrame(); break;
+      case M_RADAR: g_screen = SCR_RADAR; drawFrame(); break;
+      case M_SETTINGS: g_screen = SCR_SETTINGS; os::settings::s_grp = -1; g_sel = 0; os::settings::sOff = 0; drawFrame(); break;
       default: if (dev::unlocked()) { g_screen = SCR_DEV; drawFrame(); } break;
     }
     return;
   }
   if (g_screen == SCR_SETTINGS) {
     using namespace os::settings;
-    switch (g_sel) {
+    int it;
+    if (s_grp < 0) {                                    // the list of groups: a group of one opens its page
+      int g = g_sel < 0 ? 0 : (g_sel >= G_N ? G_N - 1 : g_sel);
+      if (groupLen(g) > 1) { s_grp = g; g_sel = 0; sOff = 0; drawFrame(); return; }
+      it = GROUP[g][0];
+    } else it = itemAt(g_sel);
+    switch (it) {
+      case S_LORAMON: os::lora::open(); g_screen = SCR_RADIO; drawFrame(); break;
       case S_RADIO:   g_screen = SCR_LORA; g_sel = 0; g_loraEdit = -1; drawFrame(); break;
       case S_NAME:    os::nameedit::open(); g_screen = SCR_NAME; drawFrame(); break;
       case S_SHAREPOS: mesh::setSharePos(!mesh::sharePos()); drawFrame(); break;
@@ -1021,7 +1035,6 @@ void setup() {
   qs::apply();              // user's screen brightness
   standby::poke();
   if (ks::locked()) { os::lockui::open(); g_screen = SCR_LOCK; }   // the PIN first (or: the keys are from another chip)
-  else if (os::secui::firstAsk()) { os::secui::openFirst(); g_screen = SCR_SEC; }   // first start: protect the keys? (once)
   else g_screen = SCR_MAIN;
   drawFrame();              // hand over to the UI
   Serial.println("UI up, entering loop");
@@ -1056,10 +1069,12 @@ void handleBack() {
   switch (g_screen) {
     case SCR_MAIN:        return;                                            // already home
     case SCR_MENU:        g_screen = SCR_MAIN; break;
-    case SCR_SETTINGS:    toMenu(os::menu::M_SETTINGS); return;
+    case SCR_SETTINGS:    if (s_grp >= 0) { g_sel = s_grp; s_grp = -1; clampOff(); break; }   // a group: back to the groups
+                          toMenu(os::menu::M_SETTINGS); return;
     case SCR_SOS:         if (os::sosui::back()) break; toMenu(os::menu::M_SOS); return;
     case SCR_EW:          os::ewui::leave(); toMenu(os::menu::M_EW); return;
-    case SCR_RADIO:       toMenu(os::menu::M_LORA); return;
+    case SCR_RADIO:       toSettings(S_LORAMON); return;
+    case SCR_SCAN:        if (os::scanui::back()) break; os::scanui::leave(); toMenu(os::menu::M_SCAN); return;
     case SCR_AUDIO:       if (os::soundset::back()) break; toSettings(S_SOUND); return;
     case SCR_SCREEN:      if (os::screenset::back()) break; toSettings(S_SCREEN); return;
     case SCR_ABOUT:       g_screen = SCR_DEVINFO;  os::devinfo::s_sel = 2; break;   // ABOUT SICH lives in DEVICE
@@ -1071,8 +1086,8 @@ void handleBack() {
                           if (os::thread::busy()) voice::pttUp(true);
                           os::chats::nav.sel = chat::convIndex(os::thread::s_peer) < 0 ? 0 : chat::convIndex(os::thread::s_peer);
                           g_screen = SCR_CHATS; break;
+    case SCR_RADAR:       toMenu(os::menu::M_RADAR); return;
     case SCR_LOCATION:
-    case SCR_RADAR:
     case SCR_COMPASS:     toMenu(os::menu::M_NAV); return;
     case SCR_NODES:       if (os::nodesui::s_topo) { os::nodesui::s_topo = false; break; }
                           toMenu(os::menu::M_NODES); return;
@@ -1098,7 +1113,7 @@ void handleBack() {
     case SCR_WIFI_PASS:   g_screen = SCR_WIFI_SCAN; g_sel = 0; g_top = 0; break;
     case SCR_WEB:         toSettings(S_WEB); return;
     case SCR_BT:          toSettings(os::settings::S_BT); return;
-    case SCR_SEC:         if (os::secui::back()) break; if (os::secui::firstDone()) { g_screen = SCR_MAIN; break; } toSettings(os::settings::S_SEC); return;
+    case SCR_SEC:         if (os::secui::back()) break; toSettings(os::settings::S_SEC); return;
     case SCR_GRP:         if (os::grpui::back()) break; toSettings(os::settings::S_GRP); return;
     case SCR_LOCK:        return;
     case SCR_NET:         if (os::net::back()) break; toMenu(os::menu::M_NET); return;
@@ -1227,7 +1242,7 @@ bool isOsScreen() {
          g_screen == SCR_SCREEN || g_screen == SCR_AUDIO || g_screen == SCR_ABOUT || g_screen == SCR_SOS || g_screen == SCR_EW ||
          g_screen == SCR_CHATS || g_screen == SCR_PICK || g_screen == SCR_THREAD ||
          g_screen == SCR_NODES || g_screen == SCR_NODE || g_screen == SCR_NAME || g_screen == SCR_MAPXY || g_screen == SCR_MAPSEND ||
-         (g_screen >= SCR_DEVUNLOCK && g_screen <= SCR_SURVEY) || g_screen == SCR_WEB;
+         (g_screen >= SCR_DEVUNLOCK && g_screen <= SCR_SURVEY) || g_screen == SCR_WEB || g_screen == SCR_SCAN;
 }
 // a list row was tapped: show the highlight for a moment, then open it (as the prototype does)
 void openRow() { drawFrame(); delay(140); handlePress(); }
@@ -1271,7 +1286,8 @@ bool osTouch(touch::Gesture& g) {
     }
     case SCR_SETTINGS: {
       using namespace os::settings;
-      auto fix = [&]() { if (sOff < 0) sOff = 0; if (sOff > S_N - VIS) sOff = S_N - VIS;
+      const int SN = listLen();
+      auto fix = [&]() { if (sOff > SN - VIS) sOff = SN - VIS; if (sOff < 0) sOff = 0;
                          if (g_sel < sOff) g_sel = sOff; if (g_sel > sOff + VIS - 1) g_sel = sOff + VIS - 1; };
       if (g.type == touch::DRAG) {
         dragged = true; acc -= g.dy;
@@ -1288,7 +1304,7 @@ bool osTouch(touch::Gesture& g) {
       if (dt == 2) { buzzer::confirm(); os::dv::unlock::open(); g_screen = SCR_DEVUNLOCK; return true; }
       if (dt == 1) { buzzer::click(); return true; }
       int r = rowAt(g.x, g.y);
-      if (r >= 0 && r < S_N) { buzzer::click(); g_sel = r; openRow(); }
+      if (r >= 0 && r < SN) { buzzer::click(); g_sel = r; openRow(); }
       return false;
     }
     case SCR_CHATS: {
@@ -1568,6 +1584,8 @@ void loop() {
     s_shadeWas = os::shade::s_on;
   }
 
+  os::scanui::tick();                                       // the LoRa scanner: on until turned off by hand (also under the map)
+
   if (fwupd::active() || os::upd::progressOn()) {           // writing a firmware: the screen shows the progress
     uint8_t k = keyboard::read(); mcpx::takeSteps(); mcpx::takePress(); bool lg = mcpx::takeLong();
     if ((lg || k == keyboard::K_ESC) && fwnet::state() == fwnet::DOWNLOADING) {   // hold / Esc: stop the internet download
@@ -1836,8 +1854,12 @@ keysDone:
       os::soundset::step(step);
     } else if (g_screen == SCR_EW) {
       os::ewui::step(step);
-    } else if (g_screen == SCR_COMPASS || g_screen == SCR_LOCATION || g_screen == SCR_RADAR) {
+    } else if (g_screen == SCR_COMPASS || g_screen == SCR_LOCATION) {
       os::nav::step(step > 0 ? 1 : -1);
+    } else if (g_screen == SCR_RADAR) {
+      os::nav::radarStep(step > 0 ? 1 : -1);
+    } else if (g_screen == SCR_SCAN) {
+      os::scanui::step(step);
     } else if (g_screen == SCR_RADIO) {
       os::lora::step(step);
     } else if (g_screen == SCR_MESSAGES) {
@@ -1892,7 +1914,7 @@ keysDone:
   if (millis() - tBlink > 200) {
     tBlink = millis();
     if (mesh::unread() > 0 || g_screen == SCR_NODES || g_screen == SCR_LOCATION || g_screen == SCR_COMPASS ||
-        g_screen == SCR_RADAR || g_screen == SCR_RADIO || g_screen == SCR_MESSAGES ||
+        g_screen == SCR_RADAR || g_screen == SCR_RADIO || g_screen == SCR_MESSAGES || g_screen == SCR_SCAN ||
         g_screen == SCR_WIFI || g_screen == SCR_WIFI_PASS) dirty = true;      // (the password cursor blinks)
   }
   // clock tick (updates HH:MM in the status bar everywhere)

@@ -336,7 +336,7 @@ bool report() {
   if (gps::hasFix()) k += snprintf(t + k, sizeof(t) - k, " \xC2\xB7 %.5f%c %.5f%c", fabs(gps::lat()), gps::lat() < 0 ? 'S' : 'N', fabs(gps::lon()), gps::lon() < 0 ? 'W' : 'E');
   else if (gps::hasLastFix()) k += snprintf(t + k, sizeof(t) - k, " \xC2\xB7 %.5f%c %.5f%c LAST", fabs(gps::lastLat()), gps::lastLat() < 0 ? 'S' : 'N', fabs(gps::lastLon()), gps::lastLon() < 0 ? 'W' : 'E');
   bool ok = chat::sendText(chat::ALL, t);
-  if (ok) logAdd("REPORT sent to # ALL");
+  if (ok) logAdd("REPORT sent to the network channel");
   return ok;
 }
 

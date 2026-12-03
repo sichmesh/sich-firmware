@@ -23,6 +23,7 @@
 #include "buzzer.h"
 #include "seccore.h"
 #include "vault.h"
+#include "meshid.h"
 
 namespace chat {
 namespace {
@@ -36,6 +37,8 @@ constexpr const char* BAD  = "/sdcard/sich/chat.sx.bad";
 constexpr long COMPACT_AT = 384 * 1024;         // rewrite the log when it gets this big
 constexpr int  MAX_TRIES = 3;                   // DM transmissions before FAILED
 constexpr uint32_t ACK_WAIT_MS = 15000;         // first ACK wait; +5 s per retry
+constexpr uint32_t STUCK_MS = 4UL * 60 * 1000;  // a DM that cannot be sealed (its receiver's key does not come): FAILED after
+                                                // this (the key is asked again every 3.5 min; the receiver answers every 3)
 
 struct Item {
   Entry    e;
@@ -45,6 +48,7 @@ struct Item {
   uint32_t gotMask;      // voice: which packets arrived
   uint8_t  tries;
   uint32_t nextTry;
+  uint32_t stuckMs;      // a DM the radio could not send (no receiver key yet): since when (0 = it went out / not tried)
   bool     unread, wNew, wStat;
 };
 Item*    s_it = nullptr;
@@ -185,6 +189,7 @@ void writeStatus(FILE* f, const Item& it) {
 // the whole history from memory -> chat.tmp -> chat.sx (sealed); then the plain chat.log (if any) is wiped.
 // Used for the migration, compaction and to heal the log after a failed append.
 volatile bool s_rewrite = false;               // the log on the card must be rewritten before anything is appended
+volatile bool s_rewriteNow = false;            // ...at once (a conversation was deleted: not after the 30 s retry pause)
 bool rewriteAll(bool locked) {
   if (!sdOk() || !sec::ready()) return false;
   mkdir(DIR, 0775);
@@ -307,8 +312,8 @@ void flush() {
   if (!sdOk() || !sec::ready()) return;          // never written plain: without the key the history stays in memory
   if (s_rewrite) {                               // migration not done / a broken append: rewrite all first, append nothing
     static uint32_t tTry = 0;
-    if (millis() - tTry < 30000) return;
-    tTry = millis();
+    if (millis() - tTry < 30000 && !s_rewriteNow) return;
+    tTry = millis(); s_rewriteNow = false;
     if (rewriteAll(true)) s_rewrite = false;
     return;
   }
@@ -414,10 +419,11 @@ void handleSend() {
   if (!pick) { unlock(); return; }
   Entry e = pick->e;                                 // copy; send without the lock
   int len = strlen(e.text);
-  bool canAir = mesh::radioOk() &&
+  bool canAir = mesh::radioOk() && mid::ready() &&
                 mesh::airUsedMs() + mesh::airtimeMs(mesh::textPacketLen(len)) <= mesh::airLimitMs();
   if (!canAir) {                                     // stays queued; a retry waits a bit
     pick->nextTry = now + (mesh::radioOk() ? 5000 : 2000);
+    pick->stuckMs = 0;                               // (the radio off / no airtime: not the missing key, the wait starts again)
     unlock();
     return;
   }
@@ -427,19 +433,29 @@ void handleSend() {
   bool ok = mesh::sendText(e.peer, e.text, len, e.peer != ALL, e.id);
   lock();
   pick = findMine(e.id);
+  bool firstFail = false, gaveUp = false;
   if (pick) {
     if (ok) {
       pick->tries++;
       pick->e.status = SENT;
       pick->nextTry = millis() + ACK_WAIT_MS + pick->tries * 5000;
+      pick->stuckMs = 0;
     } else {                                         // the radio did not send it: not a try, wait a bit
-      pick->e.status = wasQueued ? QUEUED : SENT;
-      pick->nextTry = millis() + 3000;
+      const uint32_t t = millis() ? millis() : 1;
+      if (!pick->stuckMs) { pick->stuckMs = t; firstFail = true; }
+      if (e.peer != ALL && t - pick->stuckMs >= STUCK_MS) {   // its receiver's key never came: shown as not delivered
+        pick->e.status = FAILED; gaveUp = true;
+      } else {
+        pick->e.status = wasQueued ? QUEUED : SENT;
+        pick->nextTry = t + 3000;
+      }
     }
     pick->wStat = true; s_changed++;
   }
   unlock();
-  Serial.printf("Chat TX %08lx -> %s (try %d): %s\n", (unsigned long)e.id, e.peer == ALL ? "ALL" : "DM", pick ? pick->tries : 0, ok ? "on air" : "failed");
+  if (ok || firstFail || gaveUp)                     // (a waiting DM is tried every 3 s: its first miss and the end only)
+    Serial.printf("Chat TX %08lx -> %s (try %d): %s\n", (unsigned long)e.id, e.peer == ALL ? "ALL" : "DM", pick ? pick->tries : 0,
+                  ok ? "on air" : gaveUp ? "not sent (no key of the receiver / the radio refused): failed" : "waiting (no key of the receiver yet / the radio refused)");
   if (ok) buzzer::tx();
 }
 
@@ -478,11 +494,14 @@ uint32_t changed() { return s_changed; }
 void peerName(uint32_t peer, char* out, int n) { mesh::nodeName(peer, out, n); }
 
 namespace {
-// conversations: # ALL always first, then by newest message
+// conversations: the open network first (while it is on, or when its history is kept), then our network's channel,
+// then the personal ones by newest message
 constexpr int MAXC = 40;
 int buildConvs(Conv* c, int maxC) {
   int n = 0;
+  if (mid::openOn()) c[n++] = Conv{mesh::OPEN_CH, 0, 0, 0, false, 0, 0, ""};
   c[n++] = Conv{ALL, 0, 0, 0, false, 0, 0, ""};
+  int head = n;                                       // pinned on top
   uint32_t lastSeq[MAXC] = {0};
   for (int k = 0; k < s_n; k++) {
     Item& it = at(k);
@@ -496,8 +515,15 @@ int buildConvs(Conv* c, int maxC) {
     memcpy(v.preview, it.e.text, pl); v.preview[pl] = 0;
     lastSeq[f] = it.seq;
   }
-  for (int a = 2; a < n; a++)                         // insertion sort by newest, # ALL stays first
-    for (int b = a; b > 1 && lastSeq[b] > lastSeq[b - 1]; b--) {
+  for (int f = head; f < n; f++)                      // the open network switched off, its history kept: still on top
+    if (c[f].peer == mesh::OPEN_CH) {
+      Conv t = c[f]; uint32_t s = lastSeq[f];
+      for (int b = f; b > 0; b--) { c[b] = c[b - 1]; lastSeq[b] = lastSeq[b - 1]; }
+      c[0] = t; lastSeq[0] = s; head++;
+      break;
+    }
+  for (int a = head + 1; a < n; a++)                  // insertion sort by newest below the pinned ones
+    for (int b = a; b > head && lastSeq[b] > lastSeq[b - 1]; b--) {
       Conv t = c[b]; c[b] = c[b - 1]; c[b - 1] = t;
       uint32_t s = lastSeq[b]; lastSeq[b] = lastSeq[b - 1]; lastSeq[b - 1] = s;
     }
@@ -543,6 +569,28 @@ void markRead(uint32_t peer) {
   if (any && s_readN < 8) s_readQ[s_readN++] = {peer};
   if (any) s_changed++;
   unlock();
+}
+
+// delete a conversation: every message with that peer leaves the memory and, by a rewrite of the log, the card.
+// A personal chat disappears from the list; the channels stay (empty). A DM still queued is not sent any more.
+int clearConv(uint32_t peer) {
+  if (!s_it) return 0;
+  lock();
+  int w = 0, gone = 0;
+  for (int k = 0; k < s_n; k++) {
+    Item& it = at(k);
+    if (it.e.peer == peer) { free(it.v); it.v = nullptr; gone++; continue; }
+    if (w != k) at(w) = it;
+    w++;
+  }
+  s_n = w;
+  int r = 0;                                              // its "read" records are no use now
+  for (int i = 0; i < s_readN; i++) if (s_readQ[i].peer != peer) s_readQ[r++] = s_readQ[i];
+  s_readN = r;
+  if (gone) { s_changed++; s_rewrite = true; s_rewriteNow = true; }   // the log is written again from what is left (never appended to first)
+  unlock();
+  if (gone) Serial.printf("Chat: conversation !%08x deleted (%d messages)\n", (unsigned)peer, gone);
+  return gone;
 }
 
 bool sendText(uint32_t peer, const char* text) {

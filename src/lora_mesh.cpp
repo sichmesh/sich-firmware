@@ -17,14 +17,23 @@
 #include "meshid.h"
 #include "join.h"
 #include "seccore.h"
+#ifndef SICH_HELTEC_V4
 #include "mcpx.h"
+#endif
 #include "gps.h"
+#include "scan.h"
 #include "monocypher/monocypher.h"
 #ifdef SIM_HOST
 #include <stdlib.h>
 #define DBGP(...) do { if (getenv("DBG")) { fprintf(stderr, "[%08x] ", (unsigned)s_myId); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
 #else
 #define DBGP(...) do {} while (0)
+#endif
+// every frame from the air in the log (env flag SICH_RX_LOG): where a message stops on its way in
+#if defined(SICH_RX_LOG) && !defined(SIM_HOST)
+#define RXLOG(...) Serial.printf(__VA_ARGS__)
+#else
+#define RXLOG(...) do {} while (0)
 #endif
 
 namespace {
@@ -67,6 +76,7 @@ constexpr int8_t P433_MIN = -9;                   // SX1268 minimum output power
 // together would open both paths of the E22's switch at once).
 // every unused slot must be RADIOLIB_NC: a 0 there would mean "GPIO0" (the microSD CS)
 static_assert(Module::RFSWITCH_MAX_PINS == 5, "RadioLib changed RFSWITCH_MAX_PINS: update RF_PINS");
+#ifndef SICH_HELTEC_V4
 const uint32_t RF_PINS[Module::RFSWITCH_MAX_PINS] = {(uint32_t)pin::LORA_RXEN, RADIOLIB_NC, RADIOLIB_NC, RADIOLIB_NC, RADIOLIB_NC};
 const Module::RfSwitchMode_t RF_TABLE[] = {
   {Module::MODE_IDLE, {HIGH}},
@@ -75,6 +85,49 @@ const Module::RfSwitchMode_t RF_TABLE[] = {
   END_OF_MODE_TABLE,
 };
 void rfSwitch868() { lora.setRfSwitchTable(RF_PINS, RF_TABLE); lora.setDio2AsRfSwitch(true); }
+constexpr float lnaDb() { return 0.0f; }          // SICH-S3: the readings as they always were
+#else
+// Heltec V4: DIO2 switches the FEM between TX and RX; the FEM's other pin goes with it (RadioLib's table):
+// GC1109  CPS (GPIO46): HIGH = full PA while sending, LOW otherwise
+// KCT8103L CTX (GPIO5): HIGH while sending, LOW = receive through its LNA
+enum Fem : uint8_t { FEM_NONE = 0, FEM_GC1109, FEM_KCT8103L };
+Fem s_fem = FEM_NONE;
+const uint32_t RF_PINS_GC[Module::RFSWITCH_MAX_PINS]  = {(uint32_t)pin::FEM_GC_CPS, RADIOLIB_NC, RADIOLIB_NC, RADIOLIB_NC, RADIOLIB_NC};
+const uint32_t RF_PINS_KCT[Module::RFSWITCH_MAX_PINS] = {(uint32_t)pin::FEM_KCT_CTX, RADIOLIB_NC, RADIOLIB_NC, RADIOLIB_NC, RADIOLIB_NC};
+const Module::RfSwitchMode_t RF_TABLE[] = {
+  {Module::MODE_IDLE, {LOW}},
+  {Module::MODE_RX,   {LOW}},
+  {Module::MODE_TX,   {HIGH}},
+  END_OF_MODE_TABLE,
+};
+void rfSwitch868() {
+  if (s_fem == FEM_GC1109) lora.setRfSwitchTable(RF_PINS_GC, RF_TABLE);
+  else if (s_fem == FEM_KCT8103L) lora.setRfSwitchTable(RF_PINS_KCT, RF_TABLE);
+  lora.setDio2AsRfSwitch(true);
+}
+// the FEM's supply on, which FEM (once), enabled
+void femOn() {
+  pinMode(pin::FEM_PWR, OUTPUT); digitalWrite(pin::FEM_PWR, HIGH);
+  delay(5);
+  if (s_fem == FEM_NONE) {
+    pinMode(pin::FEM_CSD, INPUT); delay(1);
+    s_fem = digitalRead(pin::FEM_CSD) == HIGH ? FEM_KCT8103L : FEM_GC1109;
+    Serial.printf("LoRa FEM: %s\n", s_fem == FEM_KCT8103L ? "KCT8103L (V4.3)" : "GC1109 (V4.2)");
+  }
+  pinMode(pin::FEM_CSD, OUTPUT); digitalWrite(pin::FEM_CSD, HIGH);
+  int other = s_fem == FEM_KCT8103L ? pin::FEM_KCT_CTX : pin::FEM_GC_CPS;
+  pinMode(other, OUTPUT); digitalWrite(other, LOW);
+}
+void femOff() {
+  if (s_fem == FEM_NONE) return;
+  digitalWrite(pin::FEM_CSD, LOW);
+  digitalWrite(s_fem == FEM_KCT8103L ? pin::FEM_KCT_CTX : pin::FEM_GC_CPS, LOW);
+  if (s_fem == FEM_KCT8103L) digitalWrite(pin::FEM_PWR, LOW);   // the GC1109 is at uA with CSD low (kept powered)
+}
+// the KCT8103L receives through its LNA: the chip reads that much more than the antenna has (Meshtastic
+// LoRaFEMInterface.cpp: KCT8103L_LNA_GAIN_DB = 23); every RSSI of the 868 module is given at the antenna
+float lnaDb() { return s_fem == FEM_KCT8103L ? 23.0f : 0.0f; }
+#endif
 bool     s_433ok = false;
 bool     s_868ok = false;   // the 868 module answered (BUSY went low)
 
@@ -159,13 +212,12 @@ const Band* bandOf(float f, float bw) {
   return nullptr;
 }
 int chipCap(float f, float bw) {
-  if (s_region == mesh::REG_FREE) return (f >= FREE_LO && f <= FREE_HI) ? 22 : -128;   // the module's range
+  if (s_region == mesh::REG_FREE) return (f >= FREE_LO && f <= FREE_HI) ? mesh::CHIP_MAX : -128;   // the module's range
   const Band* b = bandOf(f, bw);
   if (!b) return -128;
-  // conducted = ERP + 2.15 - antenna gain - 1 dB margin: the E22 PA gain (PA_GAIN_DB) is Ebyte's figure, not measured
+  // conducted = ERP + 2.15 - antenna gain - 1 dB margin, then the chip power the board's PA turns into at most that
   int cond10 = b->erp * 10 + 21 - s_antG10 - 10;     // (0.1 dB, rounded down)
-  int chip = (cond10 >= 0 ? cond10 / 10 : -((-cond10 + 9) / 10)) - mesh::PA_GAIN_DB;
-  return chip < -9 ? -9 : chip > 22 ? 22 : chip;
+  return mesh::chipOf(cond10 >= 0 ? cond10 / 10 : -((-cond10 + 9) / 10));
 }
 int8_t txpEff() { int c = chipCap(s_freq, s_bw); if (c == -128) c = -9; return s_txp < c ? s_txp : (int8_t)c; }
 
@@ -532,7 +584,7 @@ void mineCheck(uint32_t ctr, const uint8_t* tag, bool& mine, bool& other) {
   portEXIT_CRITICAL(&s_mineMux);
 }
 // texts we sent: their frames, for byte-identical retries and to turn a counter back into the caller's id (ACKs)
-struct TxEnt { uint32_t id, ctr, t; int16_t n; uint8_t tag[v2::TAG]; uint8_t f[256]; };
+struct TxEnt { uint32_t id, ctr, t; int16_t n; uint8_t tag[v2::TAG]; uint8_t f[256]; uint32_t to, pre; };   // pre: the receiver's prekey epoch a DM was sealed to
 constexpr int TXC = 16;
 TxEnt (&s_txc)[TXC] = psArray<TxEnt, TXC>();
 int s_txcPos = 0;
@@ -560,20 +612,42 @@ uint16_t destHint(const uint8_t sid[v2::SID]) { uint16_t v = sid[0] | (sid[1] <<
 // a logical packet (type + the payload layout used inside this file) -> a v2 frame; 0 = cannot send
 // (no identity yet / LOCKED / no counter / too long / a direct one to a node whose key we do not know)
 // a recipient whose prekey we do not have (or only an old one): its NODE is asked for ("who is", spec 7)
-uint8_t s_keyWant[v2::SID]; bool s_keyWantOn = false; uint32_t s_keyWantAsked = 0;
+// receivers whose prekey a DM waits for (under mid::Lock): each asked on its own, again only after WHO_AGAIN
+struct KeyWant { bool on; uint8_t sid[v2::SID]; uint32_t asked; };
+KeyWant s_keyWant[4];
+// a receiver's prekey we may seal a DM to (spec 7). It keeps the prekeys of its own epoch and the one before, so
+// the prekey is good while the receiver is still in the epoch its NODE named: a prekey of our epoch or the one
+// before; or one from a NODE heard in the last 12 h (that is the receiver's own epoch then, even when its clock is
+// days behind ours: a device that was off catches up slowly, spec 9), at most 30 epochs back. An old NODE played
+// back never gets here (refresh takes only a NODE that is new: the replay window).
+constexpr uint32_t PRE_TRUST_MS = 12UL * 3600 * 1000;
+bool preFresh(const mid::Peer* p) {
+  if (!p || !p->preOk) return false;
+  const uint32_t e = mid::epoch();
+  if (p->preEpoch + 1 >= e) return true;
+  return p->preEpoch + 30 >= e && millis() - p->preMs < PRE_TRUST_MS;
+}
 void wantKey(const uint8_t sid[v2::SID]) {
-  if (s_keyWantOn && !memcmp(s_keyWant, sid, v2::SID)) return;
-  memcpy(s_keyWant, sid, v2::SID); s_keyWantOn = true; s_keyWantAsked = 0;
+  KeyWant* e = nullptr;
+  for (KeyWant& w : s_keyWant) if (w.on && !memcmp(w.sid, sid, v2::SID)) return;   // waiting already (its ask time stays)
+  for (KeyWant& w : s_keyWant) if (!w.on) { e = &w; break; }
+  if (!e) { e = &s_keyWant[0]; for (KeyWant& w : s_keyWant) if (w.asked && (!e->asked || w.asked < e->asked)) e = &w; }   // full: the longest asked goes
+  memcpy(e->sid, sid, v2::SID); e->on = true; e->asked = 0;
 }
 // a direct text / receipt / voice clip: a DM only the receiver opens (spec 7: X3DH with a fresh key per message)
-int encodeDm(uint32_t to, uint8_t dmType, const uint8_t* pl, int plen, uint8_t* out, uint32_t* ctrOut, uint8_t* tagOut, uint8_t hl) {
+int encodeDm(uint32_t to, uint8_t dmType, const uint8_t* pl, int plen, uint8_t* out, uint32_t* ctrOut, uint8_t* tagOut, uint8_t hl, uint32_t* preOut = nullptr) {
   if (plen < 0 || plen > v2::DM_MAX) return 0;
   uint8_t ed[32], x[32], pre[32], sidB[v2::SID]; uint32_t eB = 0;
   {
     mid::Lock l;
     mid::Peer* p = mid::peerById(to);
-    if (!p) return 0;                                 // not a node we know: nothing to address
-    if (!p->preOk || p->preEpoch + 1 < mid::epoch()) { wantKey(p->sid); return 0; }   // no (fresh) prekey: its NODE first
+    static uint32_t s_dmLogT = 0, s_dmLogTo = 0;      // (the chat retries every 3 s: one line in 30 s per receiver)
+    const bool dmLog = to != s_dmLogTo || millis() - s_dmLogT >= 30000;
+    if (!p) { if (dmLog) { s_dmLogTo = to; s_dmLogT = millis(); RXLOG("DM to %08lx: not a node we know\n", (unsigned long)to); } return 0; }   // nothing to address
+    if (!preFresh(p)) {                                // no (fresh) prekey: its NODE first
+      if (dmLog) { s_dmLogTo = to; s_dmLogT = millis(); RXLOG("DM to %08lx: no prekey (%s, its epoch %lu, ours %lu): asking its NODE\n", (unsigned long)to, p->preOk ? "old" : "none", (unsigned long)p->preEpoch, (unsigned long)mid::epoch()); }
+      wantKey(p->sid); return 0;
+    }
     memcpy(ed, p->ed, 32); memcpy(x, p->x, 32); memcpy(pre, p->pre, 32); memcpy(sidB, p->sid, v2::SID); eB = p->preEpoch;
   }
   uint8_t ephSk[32], eph[32], k[32];
@@ -596,13 +670,14 @@ int encodeDm(uint32_t to, uint8_t dmType, const uint8_t* pl, int plen, uint8_t* 
   noteMine(t.ctr, tg);
   if (ctrOut) *ctrOut = t.ctr;
   if (tagOut) memcpy(tagOut, tg, v2::TAG);
+  if (preOut) *preOut = eB;
   return n;
 }
-int encodeV2(uint32_t to, uint8_t type, const uint8_t* pl, int plen, uint8_t* out, uint32_t* ctrOut, uint8_t* tagOut = nullptr, uint8_t hl = mesh::HOPS) {
+int encodeV2(uint32_t to, uint8_t type, const uint8_t* pl, int plen, uint8_t* out, uint32_t* ctrOut, uint8_t* tagOut = nullptr, uint8_t hl = mesh::HOPS, uint32_t* preOut = nullptr) {
   using namespace mesh;
   if (!mid::ready() || plen < 0 || plen > v2::MAX_BODY) return 0;
   if (to != BROADCAST && (type == T_TEXT || type == T_ACK || type == T_APP))
-    return encodeDm(to, type == T_TEXT ? v2::DM_TEXT : type == T_ACK ? v2::DM_ACK : v2::DM_VOICE, pl, plen, out, ctrOut, tagOut, hl);
+    return encodeDm(to, type == T_TEXT ? v2::DM_TEXT : type == T_ACK ? v2::DM_ACK : v2::DM_VOICE, pl, plen, out, ctrOut, tagOut, hl, preOut);
   if (type == T_ACK) return 0;                        // (0x02 is not a frame type: receipts live inside DMs)
   uint8_t body[v2::MAX_FRAME + 8]; int bn = 0; uint8_t flags = v2::F_SIG;
   const bool direct = to != BROADCAST;
@@ -872,8 +947,9 @@ void handlePacket(const uint8_t* raw, int len, float rssi, float snr, bool repla
   using namespace mesh;
   RxV2& r = s_rx;
   if (join::isJoinFrame(raw, len)) { if (!replay && !join::onRx(raw, len)) joinRelay(raw, len, snr); return; }   // joining (spec 10.1): outside the mesh frames
-  if (!decodeV2(raw, len, r)) return;                // not ours / damaged / another network (counted by the sniffer)
+  if (!decodeV2(raw, len, r)) { if (!replay) RXLOG("RX %d B: does not open (another network / damaged)\n", len); return; }   // (counted by the sniffer)
   v2::Parsed& p = r.p;
+  RXLOG("RX %d B: type %d%s, %d hops left%s\n", len, (int)p.in.type, r.open ? " open network" : r.old ? " old secret" : "", (int)p.hops, replay ? " (held, now checked)" : "");
   if (r.old) {                                       // the old secret (spec 13): a member that did not move - never shown or passed on
     if (replay || !memcmp(p.sid, mid::mySid(), v2::SID)) return;
     mid::Lock lk;
@@ -934,7 +1010,7 @@ void handlePacket(const uint8_t* raw, int len, float rssi, float snr, bool repla
   // credit in it, so it is never past the real time: a GPS spoofer cannot make us drop honest frames
   if (p.in.t2s != 0xFFFF && !open) {
     const uint64_t ft = (uint64_t)v2::EPOCH0 + (uint64_t)r.e * v2::EPOCH_LEN + 2ull * p.in.t2s;
-    if ((uint64_t)mid::uptimeFloor() > ft + 12ull * 3600) return;
+    if ((uint64_t)mid::uptimeFloor() > ft + 12ull * 3600) { RXLOG("RX: dropped, its time is over 12 h old (a replay?)\n"); return; }
   }
   // relays: our network only (the open network is receive-only, spec 17), not what is for us alone
   const bool canRelay = !replay && !open && s_relay && !(direct && forUs) && p.hops > 0;
@@ -961,23 +1037,26 @@ void handlePacket(const uint8_t* raw, int len, float rssi, float snr, bool repla
       if (!replay && !probe) {
         const bool held = holdPending(raw, len, rssi, snr, p.sid, open, direct && forUs, hops, key);
         DBGP("held type %d from %08x (%d)", type, (unsigned)from, (int)held);
+        RXLOG("RX: sender not known yet, held until its NODE (%s)\n", held ? "kept" : "no room");
         if (canRelay && unvRelayOk(p.sid)) queueRelay(r.k, raw, len, trl, snr, key, p.hops, true);   // CCM: our network's frame
       } else if (!replay && canRelay && unvRelayOk(p.sid)) queueRelay(r.k, raw, len, trl, snr, key, p.hops, true);   // a probe: others may know it
       return;
     }
-    if (!v2::sigOk(pr->ed, netid, r.e, p)) { s_rxAttacks = s_rxAttacks + 1; return; }   // forged: not passed on
+    if (!v2::sigOk(pr->ed, netid, r.e, p)) { s_rxAttacks = s_rxAttacks + 1; RXLOG("RX: signature does not check: dropped\n"); return; }   // forged: not passed on
     verified = true;
   } else if (dm) {                                   // a DM (spec 7): only the receiver can open it
     if (!forUs) {                                    // passed on like any frame of our network (a stranger's: the small share)
+      RXLOG("RX: a DM from %08lx to %08lx (not us): passed on\n", (unsigned long)from, (unsigned long)to);
       if (canRelay && (pr || unvRelayOk(p.sid))) queueRelay(r.k, raw, len, false, snr, key, p.hops, !pr);
       return;
     }
     bool xk = false; if (pr) for (int i = 0; i < 32; i++) xk |= pr->x[i] != 0;
     if (!pr || !xk) {                                // its sender's keys are not known yet (x is not kept in flash): its NODE first
       if (!replay) { if (pr) unmarkSeen(key); holdPending(raw, len, rssi, snr, p.sid, open, true, hops, key); }
+      RXLOG("RX: a DM to us, its sender's keys not known yet: held until its NODE\n");
       return;
     }
-    if (!openDm(pr, p, r.e, dmPlain, dmN, dmType)) { s_rxAttacks = s_rxAttacks + 1; return; }
+    if (!openDm(pr, p, r.e, dmPlain, dmN, dmType)) { s_rxAttacks = s_rxAttacks + 1; RXLOG("RX: a DM to us from %08lx does not open: dropped\n", (unsigned long)from); return; }
     type = dmType == v2::DM_TEXT ? T_TEXT : dmType == v2::DM_ACK ? T_ACK : dmType == v2::DM_VOICE ? T_APP : 0;
     if (!type) return;
     body = dmPlain; bodyN = dmN;
@@ -991,6 +1070,7 @@ void handlePacket(const uint8_t* raw, int len, float rssi, float snr, bool repla
     const mid::Heard hr = mid::heard(pr, p.ctr, r.e, p.flags, h, p.sig);
     if (hr == mid::H_COPY) return;                   // two frames for one counter: a copy of that device (alarm counted)
     if (hr == mid::H_DUP) {                          // older than what we saw: a replay / a retry (or the sender went back: its probe asks)
+      RXLOG("RX: counter %lu not newer than heard from %08lx: dropped\n", (unsigned long)p.ctr, (unsigned long)from);
       if (type == T_TEXT && direct && forUs && reAckOk(from, p.ctr)) queueAck(from, p.ctr);   // a retry: our ACK was lost
       return;
     }
@@ -1043,6 +1123,7 @@ void handlePacket(const uint8_t* raw, int len, float rssi, float snr, bool repla
       break;
     case T_NODE:
       if (!open) parseNode(from, pl, plen);
+      RXLOG("NODE from %08lx%s\n", (unsigned long)from, open ? " (open network)" : "");
       if (!open && plen > 0 && (pl[0] & 1)) wantNodeReply(2000, 15UL * 60 * 1000);   // a node that came up asks for ours
       break;
     case T_POS:   if (!open) parsePos(from, pl, plen); break;
@@ -1053,7 +1134,7 @@ void handlePacket(const uint8_t* raw, int len, float rssi, float snr, bool repla
       if (probe) {                                               // a peer started: show it the highest counter we saw from it
         if (pl[8] == 2 && plen >= 17 && !memcmp(pl, p.sid, v2::SID)) queueCtra(pr, pl + 9);
       } else if (pl[8] == 1) {
-        if (!memcmp(pl, mid::mySid(), v2::SID)) wantNodeReply(1000, 3UL * 60 * 1000);
+        if (!memcmp(pl, mid::mySid(), v2::SID)) { RXLOG("CTRQ from %08lx: wants our NODE\n", (unsigned long)from); wantNodeReply(1000, 3UL * 60 * 1000); }
         else whoHeard(pl);                                       // someone asked already: ours is not needed
       }
       break;
@@ -1123,6 +1204,14 @@ volatile bool     s_paused = false; // the 868 module is lent to the EW sweep: n
 volatile bool     s_resumeQuiet = false;   // the mesh came back from the EW sweep: no "hello" announce for that
 // why the last bring-up of the 868 failed, in words (shown on the RADIO page)
 char s_why[64] = "";
+// SICH-S3: the radios' power switches are on the MCP23017 - without it, that is the reason
+#ifndef SICH_HELTEC_V4
+bool mcpOk() { return mcpx::present(); }
+void noMcp() { char sc[40]; mcpx::scanText(sc, sizeof(sc)); snprintf(s_why, sizeof(s_why), "no MCP23017 \xC2\xB7 %s", sc); }
+#else
+bool mcpOk() { return true; }
+void noMcp() {}
+#endif
 void why(const char* what, int st) {
   const char* m;
   switch (st) {
@@ -1205,13 +1294,13 @@ bool radioApply() {
     delay(30);
   }
   if (st != RADIOLIB_ERR_NONE) {
-    if (mcpx::present()) {
+    if (mcpOk()) {
       why("start", st);
       if (opErr) { char et[60]; opErrText(opErr, et, sizeof(et)); int l = strlen(s_why); snprintf(s_why + l, sizeof(s_why) - l, " \xC2\xB7 %s", et); }
       if (st == RADIOLIB_ERR_CHIP_NOT_FOUND) { char rb[16]; rawProbe868(rb, sizeof(rb)); snprintf(s_why, sizeof(s_why), "868 no SPI reply, reads %s", rb);
                                                Serial.printf("LoRa 868: register 0x0320 reads %s (want 53 58 31 32)\n", rb); }
     }
-    else { char sc[40]; mcpx::scanText(sc, sizeof(sc)); snprintf(s_why, sizeof(s_why), "no MCP23017 \xC2\xB7 %s", sc); }
+    else noMcp();
     return false;
   }
   rfSwitch868();                                // TXEN = DIO2, RXEN = GPIO13 (low only while sending)
@@ -1227,9 +1316,11 @@ void spiUp() {
   if (s_spiUp) return;
   // both NSS lines idle high before the bus starts (10k pull-ups on the board too)
   pinMode(pin::L1_NSS, OUTPUT); digitalWrite(pin::L1_NSS, HIGH);
-  pinMode(pin::L2_NSS, OUTPUT); digitalWrite(pin::L2_NSS, HIGH);
+  if (pin::L2_NSS >= 0) { pinMode(pin::L2_NSS, OUTPUT); digitalWrite(pin::L2_NSS, HIGH); }
+#ifndef SICH_HELTEC_V4
   if (pin::SD_CS >= 0) { pinMode(pin::SD_CS, OUTPUT); digitalWrite(pin::SD_CS, HIGH); }   // a microSD on the same bus stays deselected
-  pinMode(pin::LORA_RXEN, OUTPUT); digitalWrite(pin::LORA_RXEN, HIGH);   // shared RXEN: receive path open
+#endif
+  if (pin::LORA_RXEN >= 0) { pinMode(pin::LORA_RXEN, OUTPUT); digitalWrite(pin::LORA_RXEN, HIGH); }   // shared RXEN: receive path open
   loraSPI.begin(pin::LORA_SCK, pin::LORA_MISO, pin::LORA_MOSI);
   s_spiUp = true;
 }
@@ -1257,6 +1348,7 @@ bool modulePresent(int busyPin, int rstPin) {
 // 433 module: not used by the mesh — init once and keep it asleep until the
 // EW scanner needs it.
 void park433() {
+  if (pin::L2_NSS < 0) { s_433ok = false; return; }   // no 433 module on this board
   spiUp();
   if (!modulePresent(pin::L2_BUSY, pin::L2_NRST)) {
     s_433ok = false;
@@ -1274,11 +1366,14 @@ bool radioPowerOn() {
   // radio power: the 5 V rail directly (or the MCP23017 switch PA0, on by default)
   if (pin::LORA_PWR >= 0) { pinMode(pin::LORA_PWR, OUTPUT); digitalWrite(pin::LORA_PWR, HIGH); delay(100); }
   spiUp();
+#ifdef SICH_HELTEC_V4
+  femOn();
+#endif
   if (!modulePresent(pin::L1_BUSY, pin::L1_NRST)) {
     s_868ok = false;
     Serial.println("LoRa 868 (SX1262): no module (BUSY stays high)");
-    if (mcpx::present()) snprintf(s_why, sizeof(s_why), "868 module not found (BUSY)");
-    else { char sc[40]; mcpx::scanText(sc, sizeof(sc)); snprintf(s_why, sizeof(s_why), "no MCP23017 \xC2\xB7 %s", sc); }
+    if (mcpOk()) snprintf(s_why, sizeof(s_why), "868 module not found (BUSY)");
+    else noMcp();
     return false;
   }
   s_868ok = true;
@@ -1287,6 +1382,9 @@ bool radioPowerOn() {
 
 void radioPowerOff() {
   lora.sleep();
+#ifdef SICH_HELTEC_V4
+  femOff();
+#endif
   if (pin::LORA_PWR >= 0) digitalWrite(pin::LORA_PWR, LOW);
 }
 
@@ -1319,8 +1417,8 @@ void drainRx() {
   int len = lora.getPacketLength();
   if (len <= 0 || len > 255) return;
   int st = lora.readData(buf, len);
-  if (st == RADIOLIB_ERR_NONE) { sniffNote(buf, len, lora.getRSSI(), lora.getSNR(), true); handlePacket(buf, len, lora.getRSSI(), lora.getSNR()); }
-  else if (st == RADIOLIB_ERR_CRC_MISMATCH) sniffNote(buf, len, lora.getRSSI(), lora.getSNR(), false);
+  if (st == RADIOLIB_ERR_NONE) { sniffNote(buf, len, lora.getRSSI() - lnaDb(), lora.getSNR(), true); handlePacket(buf, len, lora.getRSSI() - lnaDb(), lora.getSNR()); }
+  else if (st == RADIOLIB_ERR_CRC_MISMATCH) sniffNote(buf, len, lora.getRSSI() - lnaDb(), lora.getSNR(), false);
 }
 
 // a REKEY (h.rk) or the WRAP for h.sid, in the old secret's keys of epoch h.e (spec 13); unsigned, 3 hops
@@ -1423,8 +1521,12 @@ void announceStep() {
   static uint8_t cnt = 0;                                          // 15-min rounds
   if (s_annStep == 1) {
     if (mesh::airUsedMs() > mesh::airLimitMs() / 2) { s_annStep = 0; return; }   // keep the budget for messages
-    if ((s_annWantResp || s_nodeForce || cnt % 8 == 0) && sendNode(s_annWantResp) && (mid::myRole() == mid::ROLE_MEMBER || mid::myRole() == mid::ROLE_ADMIN)) s_certDue = millis() + 1500;   // NODE (~230 B) every 2 h, + CERT
-    s_nodeForce = false;
+    if (s_annWantResp || s_nodeForce || cnt % 8 == 0) {                                    // NODE (~230 B) every 2 h, + CERT
+      if (sendNode(s_annWantResp)) {
+        s_nodeForce = false;                                                               // (not sent: the forced one stays due)
+        if (mid::myRole() == mid::ROLE_MEMBER || mid::myRole() == mid::ROLE_ADMIN) s_certDue = millis() + 1500;
+      }
+    }
     s_annWantResp = false;
   } else if (s_annStep == 2) {
     static double lastLat = 1000, lastLon = 1000;
@@ -1535,9 +1637,13 @@ void rxStep() {
         if (len > 255) len = 255;
         int st  = len > 0 ? lora.readData(buf, len) : RADIOLIB_ERR_UNKNOWN;
         if (st == RADIOLIB_ERR_NONE && len > 0) {
-          sniffNote(buf, len, lora.getRSSI(), lora.getSNR(), true);
-          handlePacket(buf, len, lora.getRSSI(), lora.getSNR());
-        } else if (st == RADIOLIB_ERR_CRC_MISMATCH && len > 0) sniffNote(buf, len, lora.getRSSI(), lora.getSNR(), false);
+          sniffNote(buf, len, lora.getRSSI() - lnaDb(), lora.getSNR(), true);
+          RXLOG("LoRa RX %d B, RSSI %.0f, SNR %.1f\n", len, lora.getRSSI() - lnaDb(), lora.getSNR());
+          handlePacket(buf, len, lora.getRSSI() - lnaDb(), lora.getSNR());
+        } else if (st == RADIOLIB_ERR_CRC_MISMATCH && len > 0) {
+          sniffNote(buf, len, lora.getRSSI() - lnaDb(), lora.getSNR(), false);
+          RXLOG("LoRa RX %d B: CRC error, RSSI %.0f, SNR %.1f\n", len, lora.getRSSI() - lnaDb(), lora.getSNR());
+        }
         lora.startReceive();
       } else if (s_active) lora.startReceive();
       xSemaphoreGive(s_radioMtx);
@@ -1553,7 +1659,7 @@ void rxStep() {
           float r = lora.getRSSI(false);
           // a receiver never reads more than about -20 dBm of channel noise: 0 / -0.5 dBm is the chip
           // answering zeros on SPI (a bad contact), not jamming - such samples are dropped
-          if (r > -140.0f && r < -20.0f) { s_ownNoise = r; s_ownNoiseSeq = s_ownNoiseSeq + 1; }
+          if (r > -140.0f && r < -20.0f) { s_ownNoise = r - lnaDb(); s_ownNoiseSeq = s_ownNoiseSeq + 1; }
         }
       }
       xSemaphoreGive(s_radioMtx);
@@ -1626,6 +1732,7 @@ void rxStep() {
       }
     }
     // who we are, every 15 min (NODE every 2 h)
+    if (mid::ready() && mid::takePreGone()) { s_nodeForce = true; s_annNow = true; }   // our prekey moved on: the others need the new one
     if (s_active && !s_annStep && (s_annNow || (int32_t)(millis() - s_nextAnn) >= 0)) {
       s_annNow = false;
       s_nextAnn = millis() + ANN_EVERY;
@@ -1635,7 +1742,7 @@ void rxStep() {
     if (s_active && !s_annStep && s_nodeReplyAt && (int32_t)(millis() - s_nodeReplyAt) >= 0) {
       if (mesh::airUsedMs() <= mesh::airLimitMs() / 100 * s_nodeReplyPct) {
         s_nodeReplyAt = 0;
-        if (sendNode(false)) s_nodeReplyLast = millis();
+        if (sendNode(false)) { s_nodeReplyLast = millis(); RXLOG("NODE sent (an answer)\n"); }
       } else if (++s_nodeReplyTries > 10) s_nodeReplyAt = 0;           // the budget stays used up: given up
       else s_nodeReplyAt = millis() + 60000;                            // over the budget now: a minute later
     }
@@ -1648,18 +1755,24 @@ void rxStep() {
         ask = true; memcpy(q, w->sid, v2::SID); q[v2::SID] = 1;
         uint32_t now = millis(); if (!now) now = 1;
         for (Pend& x : s_pend) if (x.used && !x.open && !memcmp(x.sid, q, v2::SID)) { x.asked = now; if (x.trav > hl) hl = x.trav; }
-      } else if (s_keyWantOn) {                                  // a DM waits for its receiver's prekey (spec 7)
-        mid::Lock l; mid::Peer* kp = mid::peerBySid(s_keyWant);
-        if (!kp || (kp->preOk && kp->preEpoch + 1 >= mid::epoch())) s_keyWantOn = false;
-        else if (!s_keyWantAsked || millis() - s_keyWantAsked >= WHO_AGAIN) {
-          ask = true; memcpy(q, s_keyWant, v2::SID); q[v2::SID] = 1; hl = mesh::HOPS;
-          s_keyWantAsked = millis() ? millis() : 1;
+      } else {                                                   // a DM waits for its receiver's prekey (spec 7)
+        mid::Lock l;
+        for (KeyWant& w : s_keyWant) {
+          if (!w.on) continue;
+          mid::Peer* kp = mid::peerBySid(w.sid);
+          if (!kp || preFresh(kp)) { w.on = false; continue; }
+          if (!w.asked || millis() - w.asked >= WHO_AGAIN) {
+            ask = true; memcpy(q, w.sid, v2::SID); q[v2::SID] = 1; hl = mesh::HOPS;
+            w.asked = millis() ? millis() : 1;
+            break;
+          }
         }
       }
       xSemaphoreGive(s_radioMtx);
       if (ask) {
         s_whoLast = millis(); s_whoT[s_whoI] = s_whoLast; s_whoI = (s_whoI + 1) % WHO_HOUR; if (s_whoN < WHO_HOUR) s_whoN++;
         DBGP("CTRQ for %02x%02x%02x%02x", q[3], q[2], q[1], q[0]);
+        RXLOG("CTRQ: asking %08lx for its NODE\n", (unsigned long)mid::idOfSid(q));
         txData(mesh::BROADCAST, mesh::T_CTRQ, q, sizeof(q), 0, hl);   // as far as its frame came (one hop at least), no farther
       }
     }
@@ -1715,11 +1828,15 @@ volatile bool s_scan433 = false, s_sweep868 = false;
 mesh::SweepFn s_sweepCb = nullptr;
 uint32_t s_433Gen = 0xFFFFFFFF;                 // s_resetGen when the scanner was set up
 bool     s_433Fsk = false, s_868Fsk = false;
+bool     s_433Scan = false, s_868Scan = false;  // the module is set up for the LoRa scanner (scan.h)
+// an EW sweep row is under way on that module (set before its checks): the scanner waits for it to stop
+// before it takes the module, and the row stops at the next step once the scanner wants the module
+volatile bool s_ewRow868 = false, s_ewRow433 = false;
 
 // The single transmit gate of the 868 module (caller holds s_radioMtx, so the
 // 433 scanner cannot touch its module until this returns).
 int16_t tx868(const uint8_t* data, size_t len) {
-  if (s_433Fsk) lora433.standby();               // the 433 module out of receive while we send
+  if (s_433Fsk || s_433Scan) lora433.standby();  // the 433 module out of receive while we send
   s_txSeq++;
   int16_t st = lora.transmit(const_cast<uint8_t*>(data), len);   // RXEN goes LOW for the send (RF table)
   s_txSeq++;
@@ -1738,6 +1855,7 @@ template <class R> float stepRssi(R& r, float f) {
   xSemaphoreTake(s_radioMtx, portMAX_DELAY);
   float v = r.getRSSI(false);
   xSemaphoreGive(s_radioMtx);
+  if ((void*)&r == (void*)&lora && v < -20.0f) v -= lnaDb();   // (0 / -0.5 = SPI zeros: left as they are, the caller drops them)
   return v;
 }
 bool setup433() {
@@ -1771,37 +1889,219 @@ bool setup868() {
   return st == RADIOLIB_ERR_NONE;
 }
 void restore868() {
-  if (!s_868Fsk) return;
+  if (!s_868Fsk && !s_868Scan) return;
   xSemaphoreTake(s_radioMtx, portMAX_DELAY);
-  s_868Fsk = false;
+  s_868Fsk = false; s_868Scan = false;
   s_rxFlag = false;                               // before LoRa RX starts: a packet right after must not be lost
   s_resumeQuiet = true;
   if (s_want) s_active = radioApply();
   else { radioApply(); radioPowerOff(); s_active = false; s_resumeQuiet = false; }
   s_paused = false;
   xSemaphoreGive(s_radioMtx);
-  Serial.printf("EW: 868 back to the mesh (%s)\n", s_active ? "RX" : "off");
+  Serial.printf("868 back to the mesh (%s)\n", s_active ? "RX" : "off");
 }
 void spectrumTask(void*) {
   int8_t row[S868_N];
   for (;;) {
-    if (s_sweep868 && s_868ok) {
-      if (!s_868Fsk && !setup868()) { s_sweep868 = false; continue; }
-      for (int i = 0; i < S868_N && s_sweep868; i++) { float v = stepRssi(lora, S868_F0 + i * S868_STEP); row[i] = (int8_t)(v < -127 ? -127 : v > 0 ? 0 : v); }
-      if (s_sweep868 && s_sweepCb) s_sweepCb(868, row, S868_N, S868_F0, S868_STEP);
-    } else if (s_868Fsk) restore868();
-    if (s_scan433 && s_433ok) {
-      if (!s_433Fsk || s_433Gen != s_resetGen) { if (!setup433()) { vTaskDelay(pdMS_TO_TICKS(5000)); continue; } }
+    s_ewRow868 = true;
+    if (s_sweep868 && s_868ok && !scan::on(scan::B868) && !s_868Scan) {
+      if (!s_868Fsk && !setup868()) { s_sweep868 = false; s_ewRow868 = false; continue; }
+      int i = 0;
+      for (; i < S868_N && s_sweep868 && !scan::on(scan::B868); i++) { float v = stepRssi(lora, S868_F0 + i * S868_STEP); row[i] = (int8_t)(v < -127 ? -127 : v > 0 ? 0 : v); }
+      if (i == S868_N && s_sweep868 && s_sweepCb) s_sweepCb(868, row, S868_N, S868_F0, S868_STEP);
+    } else if (s_868Fsk && !scan::on(scan::B868)) restore868();
+    s_ewRow868 = false;
+    s_ewRow433 = true;
+    if (s_scan433 && s_433ok && !scan::on(scan::B433) && !s_433Scan) {
+      if (!s_433Fsk || s_433Gen != s_resetGen) { if (!setup433()) { s_ewRow433 = false; vTaskDelay(pdMS_TO_TICKS(5000)); continue; } }
       uint32_t tx0 = s_txSeq;
-      for (int i = 0; i < S433_N && s_scan433; i++) { float v = stepRssi(lora433, S433_F0 + i * S433_STEP); row[i] = (int8_t)(v < -127 ? -127 : v > 0 ? 0 : v); }
+      int i = 0;
+      for (; i < S433_N && s_scan433 && !scan::on(scan::B433); i++) { float v = stepRssi(lora433, S433_F0 + i * S433_STEP); row[i] = (int8_t)(v < -127 ? -127 : v > 0 ? 0 : v); }
+      s_ewRow433 = false;
+      if (i < S433_N) continue;                   // stopped part way (the scanner wants the module): not a row
       if (s_433Gen != s_resetGen) continue;       // reset in the middle of the sweep: this row is not real
       if (s_txSeq != tx0) continue;               // our own 868 sent meanwhile (433 was in standby): not a real row
       if (s_scan433 && s_sweepCb) s_sweepCb(433, row, S433_N, S433_F0, S433_STEP);
       vTaskDelay(pdMS_TO_TICKS(20));
     } else {
+      s_ewRow433 = false;
       if (s_433Fsk && !s_scan433) sleep433();
       vTaskDelay(pdMS_TO_TICKS(100));
     }
+  }
+}
+
+// ---------------------------------------------------------------- the LoRa scanner (scan.h)
+// Each module walks its band's list of other networks' channels: a channel activity check (CAD), a
+// receive when it finds LoRa, longer listening where it was busy. 868: the module leaves the mesh for
+// it (like the EW waterfall) and comes back when the scanner closes. 433: never used for the mesh; the
+// EW 433 watch pauses meanwhile. Nothing is ever sent: the 868 mesh TX is off while it is lent
+// (s_active false), the 433 module cannot send at all (Rx1268).
+constexpr int8_t P868_SCAN = -9;                 // output power while lent (never used: nothing is sent)
+
+// LoRa airtime of a packet of len bytes on a channel (ms), explicit header, CRC, CR 4/8 (the longest)
+float scanAirMs(const scan::Target& t, int len) {
+  float tsym = (float)(1 << t.sf) / t.bw;        // ms (bw in kHz)
+  int de = tsym > 16.0f ? 1 : 0;
+  float num = 8.0f * len - 4.0f * t.sf + 28 + 16;
+  int nPay = 8 + (int)fmaxf(ceilf(num / (4.0f * (t.sf - 2 * de))) * 8, 0.0f);
+  return (scan::preamble(t) + 4.25f) * tsym + nPay * tsym;
+}
+
+template <class R> bool scanSetup(R& r, int band) {
+  const scan::Target& t = scan::target(band, 0);
+  xSemaphoreTake(s_radioMtx, portMAX_DELAY);
+  bool wasActive = false;
+  if (band == scan::B868) { s_paused = true; wasActive = s_active; s_active = false; }   // mesh off the air
+  int st = r.begin(t.freq, t.bw, t.sf, 8, t.sync, band == scan::B868 ? P868_SCAN : P433_MIN, 16, radio::TCXO_V, false);
+  if (st == RADIOLIB_ERR_NONE) {
+    if (band == scan::B868) rfSwitch868(); else { r.setOutputPower(P433_MIN); r.setDio2AsRfSwitch(true); }
+    r.setRxBoostedGainMode(true);
+    r.setFrequency(t.freq);                      // image calibration for this band, once
+    if (band == scan::B868) { s_868Scan = true; s_868Fsk = false; } else { s_433Scan = true; s_433Fsk = false; s_433Gen = s_resetGen; }
+  } else if (band == scan::B868) {
+    s_rxFlag = false; s_resumeQuiet = wasActive; s_active = wasActive ? radioApply() : false;
+    if (!s_active) { radioPowerOff(); s_resumeQuiet = false; }
+    s_paused = false;
+  }
+  xSemaphoreGive(s_radioMtx);
+  Serial.printf("LoRa scanner %s: %s (%d)\n", band == scan::B868 ? "868" : "433", st == RADIOLIB_ERR_NONE ? "on" : "setup failed", st);
+  return st == RADIOLIB_ERR_NONE;
+}
+void scanStop(int band) {
+  if (band == scan::B868) { if (s_868Scan) restore868(); return; }
+  if (!s_433Scan) return;
+  xSemaphoreTake(s_radioMtx, portMAX_DELAY); lora433.sleep(); s_433Scan = false; xSemaphoreGive(s_radioMtx);
+  Serial.println("LoRa scanner 433: off");
+}
+
+// one step: a channel check, or listening (also after a check that found LoRa)
+// Has the radio raised this IRQ? The DIO1 pin first (cheap); every 10th look the IRQ register itself over SPI,
+// so a missed or unwired pin cannot leave a packet unread.
+template <class R> uint32_t irqNow(R& r) {
+  xSemaphoreTake(s_radioMtx, portMAX_DELAY);
+  uint32_t fl = r.getIrqFlags();
+  xSemaphoreGive(s_radioMtx);
+  return fl;
+}
+template <class R> bool irqUp(R& r, int dio1, uint32_t bit, uint32_t& look) {
+  if (digitalRead(dio1)) return true;
+  return ++look % 10 == 0 && (irqNow(r) & bit);
+}
+template <class R> void scanStep(R& r, int band, int dio1) {
+  uint32_t look = 0;
+  uint32_t listen = 0;
+  int ti = scan::next(band, millis(), listen);
+  if (ti < 0) { vTaskDelay(pdMS_TO_TICKS(50)); return; }
+  const scan::Target& t = scan::target(band, ti);
+  float tsym = (float)(1 << t.sf) / t.bw;
+  xSemaphoreTake(s_radioMtx, portMAX_DELAY);
+  r.standby(RADIOLIB_SX126X_STANDBY_XOSC);
+  r.setFrequency(t.freq, true); r.setBandwidth(t.bw); r.setSpreadingFactor(t.sf); r.setSyncWord(t.sync);
+  r.setPreambleLength(scan::preamble(t)); r.invertIQ(false);
+  xSemaphoreGive(s_radioMtx);
+
+  bool isCatch = false;
+  if (!listen) {
+    ChannelScanConfig_t cfg;
+    cfg.cad.symNum = scan::cadSymbols(t) == 4 ? RADIOLIB_SX126X_CAD_ON_4_SYMB : RADIOLIB_SX126X_CAD_ON_2_SYMB;
+    cfg.cad.detPeak = RADIOLIB_SX126X_CAD_PARAM_DEFAULT; cfg.cad.detMin = RADIOLIB_SX126X_CAD_PARAM_DEFAULT;
+    cfg.cad.exitMode = RADIOLIB_SX126X_CAD_GOTO_STDBY; cfg.cad.timeout = 0;
+    cfg.cad.irqFlags = RADIOLIB_IRQ_CAD_DEFAULT_FLAGS; cfg.cad.irqMask = RADIOLIB_IRQ_CAD_DEFAULT_MASK;
+    uint32_t tx0 = s_txSeq;
+    xSemaphoreTake(s_radioMtx, portMAX_DELAY);
+    int st = r.startChannelScan(cfg);
+    xSemaphoreGive(s_radioMtx);
+    if (st != RADIOLIB_ERR_NONE) { vTaskDelay(pdMS_TO_TICKS(5)); return; }
+    uint32_t t0 = millis(), lim = (uint32_t)(tsym * 6) + 5;
+    while (!irqUp(r, dio1, RADIOLIB_SX126X_IRQ_CAD_DONE, look) && millis() - t0 < lim) vTaskDelay(1);
+    xSemaphoreTake(s_radioMtx, portMAX_DELAY);
+    int res = r.getChannelScanResult();
+    r.standby(RADIOLIB_SX126X_STANDBY_XOSC);
+    xSemaphoreGive(s_radioMtx);
+    if (s_txSeq != tx0) return;                  // our 868 sent meanwhile (433 was in standby): no answer
+    if (!scan::onCad(band, ti, res == RADIOLIB_LORA_DETECTED, millis())) return;
+    listen = scan::catchMs(t);                   // LoRa there: wait for its preamble
+  }
+  if (listen <= scan::catchMs(t)) isCatch = true;
+
+  // receive until the end; a packet whose preamble was found by then is kept to its end
+  static uint8_t buf[256];
+  const uint32_t irqFlags = RADIOLIB_IRQ_RX_DEFAULT_FLAGS | (1UL << RADIOLIB_IRQ_PREAMBLE_DETECTED);
+  const uint32_t irqMask = (1UL << RADIOLIB_IRQ_RX_DONE);
+  int stage = 0;                                 // 1: a preamble came, waiting for its header; 2: for its end
+  int got = 0;
+  uint32_t tx0 = s_txSeq;
+  xSemaphoreTake(s_radioMtx, portMAX_DELAY);
+  r.startReceive(RADIOLIB_SX126X_RX_TIMEOUT_INF, irqFlags, irqMask, 0);
+  xSemaphoreGive(s_radioMtx);
+  uint32_t end = millis() + listen;
+  for (;;) {
+    if (!scan::on(band)) break;
+    if (s_txSeq != tx0) {                        // the 433 module was put to standby for our 868 send: listen again
+      tx0 = s_txSeq;
+      xSemaphoreTake(s_radioMtx, portMAX_DELAY);
+      r.startReceive(RADIOLIB_SX126X_RX_TIMEOUT_INF, irqFlags, irqMask, 0);
+      xSemaphoreGive(s_radioMtx);
+    }
+    if (irqUp(r, dio1, RADIOLIB_SX126X_IRQ_RX_DONE, look)) {
+      xSemaphoreTake(s_radioMtx, portMAX_DELAY);
+      uint32_t fl = r.getIrqFlags();
+      int len = 0, st = RADIOLIB_ERR_UNKNOWN; float rssi = 0, snr = 0;
+      if (fl & RADIOLIB_SX126X_IRQ_RX_DONE) {
+        len = (int)r.getPacketLength();
+        if (len > 0 && len <= 255) st = r.readData(buf, len);
+        rssi = r.getRSSI() - ((void*)&r == (void*)&lora ? lnaDb() : 0.0f); snr = r.getSNR();
+        r.startReceive(RADIOLIB_SX126X_RX_TIMEOUT_INF, irqFlags, irqMask, 0);
+      }
+      xSemaphoreGive(s_radioMtx);
+      if (len > 0 && len <= 255) {
+        got++;
+        scan::onPacket(band, ti, buf, len, st == RADIOLIB_ERR_NONE, (int16_t)lroundf(rssi), snr, millis());
+      }
+      if (stage) break;                          // the packet that ran past the end is in
+    }
+    if ((int32_t)(millis() - end) >= 0) {
+      if (stage == 2) break;
+      xSemaphoreTake(s_radioMtx, portMAX_DELAY);
+      uint32_t fl = r.getIrqFlags();
+      if (!(fl & RADIOLIB_SX126X_IRQ_HEADER_VALID) && (fl & RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED))
+        r.clearIrqFlags(RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED);
+      xSemaphoreGive(s_radioMtx);
+      if (fl & RADIOLIB_SX126X_IRQ_HEADER_VALID) {            // its header is in: the time to finish
+        end = millis() + (uint32_t)scanAirMs(t, 255); stage = 2;
+      } else if (stage == 0 && (fl & RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED)) {   // a preamble: wait for its header
+        end = millis() + (uint32_t)((scan::preamble(t) + 4.25f + 10) * tsym) + 2; stage = 1;
+      } else break;
+    }
+    vTaskDelay(1);
+  }
+  xSemaphoreTake(s_radioMtx, portMAX_DELAY);
+  r.standby(RADIOLIB_SX126X_STANDBY_XOSC);
+  xSemaphoreGive(s_radioMtx);
+  if (isCatch && !got) scan::onMiss(band, ti, millis());
+}
+
+void scanTask(void* arg) {
+  const int band = (int)(intptr_t)arg;
+  for (;;) {
+    bool want = scan::on(band) && (band == scan::B868 ? s_868ok : s_433ok);
+    bool have = band == scan::B868 ? s_868Scan : s_433Scan;
+    if (!want) {
+      if (have) scanStop(band);
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
+    if (!have) {
+      volatile bool& row = band == scan::B868 ? s_ewRow868 : s_ewRow433;
+      while (row) vTaskDelay(1);                                 // an EW row on this module stops at its next step
+      if (band == scan::B868 && s_868Fsk) restore868();          // from the EW waterfall to the scanner
+      if (band == scan::B433 && s_433Fsk) sleep433();
+      bool ok = band == scan::B868 ? scanSetup(lora, band) : scanSetup(lora433, band);
+      if (!ok) { vTaskDelay(pdMS_TO_TICKS(3000)); continue; }
+    }
+    if (band == scan::B868) scanStep(lora, band, pin::LORA_DIO1);
+    else scanStep(lora433, band, pin::L2_DIO1);
   }
 }
 
@@ -1824,7 +2124,11 @@ bool begin() {
   s_myId = mid::ready() ? mid::myId() : 0;          // our node id: the v2 sid (identityReady() sets it later on a locked boot)
   if (!s_jobQ) s_jobQ = xQueueCreate(4, sizeof(Job*));
   xTaskCreatePinnedToCore(rxTask, "loraRx", 6144, nullptr, 2, nullptr, 0);
+#ifndef SICH_HELTEC_V4                            // Heltec V4: no EW monitor, no LoRa scanner (their stacks stay free for Bluetooth)
   xTaskCreatePinnedToCore(spectrumTask, "ewScan", 4096, nullptr, 1, nullptr, 0);
+  xTaskCreatePinnedToCore(scanTask, "scan868", 4096, (void*)(intptr_t)scan::B868, 2, nullptr, 0);
+#endif
+  if (s_433ok) xTaskCreatePinnedToCore(scanTask, "scan433", 4096, (void*)(intptr_t)scan::B433, 2, nullptr, 0);
 
   if (s_want) {
     xSemaphoreTake(s_radioMtx, portMAX_DELAY);
@@ -1866,10 +2170,11 @@ bool scanning433()     { return s_scan433 && s_433ok; }
 void sweep868(bool on) { s_sweep868 = on; }
 bool sweeping868()     { return s_sweep868 || s_868Fsk; }
 bool paused()          { return s_paused; }
+bool scanning868()     { return s_868Scan; }
 bool ownNoise(float& dbm, uint32_t& seq) { if (!s_active || s_paused) return false; dbm = s_ownNoise; seq = s_ownNoiseSeq; return seq != 0; }
 
 const char* statusText() {
-  if (s_paused) return "EW";
+  if (s_paused) return s_868Scan ? "SCAN" : "EW";
   if (!s_want)  return "ВИМК";
   return s_active ? "RX" : "FAIL";
 }
@@ -1907,7 +2212,7 @@ const char* profileName() { return "SICH"; }
 int  txPower()          { return txpEff(); }
 void setTxPower(int dbm) {
   if (dbm < -9) dbm = -9;
-  if (dbm > 22) dbm = 22;
+  if (dbm > CHIP_MAX) dbm = CHIP_MAX;
   int c = chipCap(s_freq, s_bw); if (c != -128 && dbm > c) dbm = c;
   xSemaphoreTake(s_radioMtx, portMAX_DELAY);
   s_txp = (int8_t)dbm;
@@ -1916,7 +2221,29 @@ void setTxPower(int dbm) {
   saveSettings();
 }
 
-int  txPowerOut()       { return txpEff() + PA_GAIN_DB; }
+int  txPowerOut()       { return outOf(txpEff()); }
+
+// ---- the board's PA: chip power -> power at the antenna connector ----
+#ifndef SICH_HELTEC_V4
+int  paGain(int)         { return PA_GAIN_DB; }
+const char* femName()    { return "E22 PA"; }
+#else
+// measured TX gain of each FEM by chip power 0..21 dBm (Meshtastic LoRaFEMInterface::powerConversion);
+// below 0 dBm the gain at 0
+int  paGain(int chip) {
+  static const uint8_t GC[22]  = {11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 10, 10, 9, 9, 8, 7};
+  static const uint8_t KCT[22] = {13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 12, 12, 11, 11, 10, 9, 8, 7};
+  int i = chip < 0 ? 0 : chip > 21 ? 21 : chip;
+  return s_fem == FEM_KCT8103L ? KCT[i] : GC[i];      // (before the FEM is known: the GC1109's, the lower one)
+}
+const char* femName()    { return s_fem == FEM_KCT8103L ? "KCT8103L" : s_fem == FEM_GC1109 ? "GC1109" : "FEM"; }
+#endif
+int  outOf(int chip)     { return chip + paGain(chip); }
+int  chipOf(int out) {
+  int best = CHIP_MIN;                                // the most chip power whose output stays at or below 'out'
+  for (int c = CHIP_MIN; c <= CHIP_MAX; c++) if (outOf(c) <= out) best = c;
+  return best;
+}
 
 // ---- regions ----
 int  region()            { return s_region; }
@@ -1925,7 +2252,7 @@ const char* regionName(int r) { return (r >= 0 && r < REGION_N) ? REGIONS[r].nam
 int  antGain10()         { return s_antG10; }
 bool freqAllowed(float f, float bw) { return chipCap(f, bw) != -128; }
 int  txChipMax(float f, float bw) { return chipCap(f, bw); }
-int  txOutMax()          { int c = chipCap(s_freq, s_bw); return c == -128 ? -128 : c + PA_GAIN_DB; }
+int  txOutMax()          { int c = chipCap(s_freq, s_bw); return c == -128 ? -128 : outOf(c); }
 void limitsChanged() {
   xSemaphoreTake(s_radioMtx, portMAX_DELAY);
   if (!freqAllowed(s_freq, s_bw)) { s_freq = net().freq; s_bw = net().bw; s_sf = net().sf; s_cr = net().cr; }
@@ -2046,17 +2373,24 @@ bool sendTextNow(void* a) {
   const TextJob& j = *(const TextJob*)a;
   const uint32_t to = j.to, id = j.id; const char* text = j.t; const int tlen = j.n;
   uint8_t b[256]; int n = 0;
+  // a retry is the very same frame (the receiver keeps one copy), unless it was a DM sealed to a prekey its receiver
+  // has dropped since (a NODE of it two epochs on): nobody can open that one, it is sealed again
+  uint32_t preNow = 0; bool preKnown = false;
+  if (to != BROADCAST) { mid::Lock l; if (mid::Peer* q = mid::peerById(to)) if (q->preOk) { preNow = q->preEpoch; preKnown = true; } }
   xSemaphoreTake(s_txcMtx, portMAX_DELAY);
   for (int i = 0; i < TXC; i++)
-    if (s_txc[i].n > 0 && s_txc[i].id == id && millis() - s_txc[i].t < 30UL * 60 * 1000) { n = s_txc[i].n; memcpy(b, s_txc[i].f, n); break; }
+    if (s_txc[i].n > 0 && s_txc[i].id == id && millis() - s_txc[i].t < 30UL * 60 * 1000) {
+      if (to != BROADCAST && s_txc[i].to == to && preKnown && preNow > s_txc[i].pre + 1) { s_txc[i].n = 0; RXLOG("DM %08lx: its receiver's prekey changed: sealed again\n", (unsigned long)id); break; }
+      n = s_txc[i].n; memcpy(b, s_txc[i].f, n); break;
+    }
   xSemaphoreGive(s_txcMtx);
   if (!n) {
-    uint32_t ctr = 0; uint8_t tag[v2::TAG];
-    n = encodeV2(to, T_TEXT, (const uint8_t*)text, tlen, b, &ctr, tag);
+    uint32_t ctr = 0, pre = 0; uint8_t tag[v2::TAG];
+    n = encodeV2(to, T_TEXT, (const uint8_t*)text, tlen, b, &ctr, tag, mesh::HOPS, &pre);
     if (n <= 0) return false;
     xSemaphoreTake(s_txcMtx, portMAX_DELAY);
     TxEnt& e = s_txc[s_txcPos]; s_txcPos = (s_txcPos + 1) % TXC;
-    e.id = id; e.ctr = ctr; e.t = millis(); e.n = (int16_t)n; memcpy(e.f, b, n); memcpy(e.tag, tag, v2::TAG);
+    e.id = id; e.ctr = ctr; e.t = millis(); e.n = (int16_t)n; memcpy(e.f, b, n); memcpy(e.tag, tag, v2::TAG); e.to = to; e.pre = pre;
     xSemaphoreGive(s_txcMtx);
   }
   return sendFrame(b, n);
@@ -2077,6 +2411,7 @@ void networkChanged() {
 }
 // roles (spec 10.2): what a node is in our network (mid::Role), and certifying one (founder / admin)
 uint8_t nodeRole(uint32_t id) { mid::Lock l; mid::Peer* p = mid::peerById(id); return p ? p->role : 0; }
+bool nodeDmKey(uint32_t id) { mid::Lock l; mid::Peer* p = mid::peerById(id); return p && p->preOk; }
 bool certifyEd(const uint8_t ed[32], uint8_t role) {
   uint8_t b[mid::CERT_MAX];
   const int n = mid::issue(ed, role, b);
@@ -2166,8 +2501,14 @@ int rssiHistory(uint32_t id, int8_t* rssi, uint32_t* ageMs, int maxN) {
   return n;
 }
 void nodeName(uint32_t id, char* out, int n) {
-  if (id == 0xFFFFFFFFUL) { snprintf(out, n, "# ALL"); return; }
-  if (id == OPEN_CH) { snprintf(out, n, "! \xD0\x92\xD0\x86\xD0\x94\xD0\x9A\xD0\xA0\xD0\x98\xD0\xA2\xD0\x90 (\xD0\xBD\xD0\xB5\xD0\xB7\xD0\xB0\xD1\x85\xD0\xB8\xD1\x89\xD0\xB5\xD0\xBD\xD0\xBE)"); return; }   // "! ВІДКРИТА (незахищено)": always marked (spec 17)
+  if (id == 0xFFFFFFFFUL || id == OPEN_CH) {         // the channels (cut on a character boundary): our network's name;
+    const char* nn = id == OPEN_CH                    // the open network always marked (spec 17): "ВІДКРИТА · незахищено"
+      ? "\xD0\x92\xD0\x86\xD0\x94\xD0\x9A\xD0\xA0\xD0\x98\xD0\xA2\xD0\x90 \xC2\xB7 \xD0\xBD\xD0\xB5\xD0\xB7\xD0\xB0\xD1\x85\xD0\xB8\xD1\x89\xD0\xB5\xD0\xBD\xD0\xBE"
+      : mid::netName();
+    if (!nn || !nn[0]) nn = "SICH";
+    int l = strlen(nn); if (l > n - 1) { l = n - 1; while (l > 0 && ((uint8_t)nn[l] & 0xC0) == 0x80) l--; }
+    memcpy(out, nn, l); out[l] = 0; return;
+  }
   if (id == s_myId) { char ln[25], sn[5]; ownName(ln, sn); snprintf(out, n, "%s", ln); return; }
   out[0] = 0;
   xSemaphoreTake(s_msgMtx, portMAX_DELAY);

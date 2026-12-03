@@ -60,7 +60,11 @@ int parseHeader(const uint8_t h[HDR], Hdr& o) {
   return OK;
 }
 
+#ifdef SICH_HELTEC_V4
+const char* variant() { return "heltec-v4"; }   // Heltec WiFi LoRa 32 V4: an S3 image never goes on it, nor this one on an S3
+#else
 const char* variant() { return "s3"; }    // SICH-S3: one image for every ESP32-S3 N16R8 board
+#endif
 
 // what follows the three numbers: a pre-release ("-alpha.N" < "-beta.N" < "-rc.N") comes before
 // the release itself; anything else ("-s3", nothing) is the release. rank 0..2 + its number, 3 = release

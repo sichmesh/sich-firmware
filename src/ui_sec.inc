@@ -113,7 +113,7 @@ void key(uint8_t k) { if (pinent::key(k) == 1) tryNow(); }
 // ================================================================ SETTINGS > SECURITY
 namespace secui {
 enum Mode { LIST, CONSENT, PIN1, PIN2, RC, WIPE, MSG };
-enum Act { A_BIND, A_PIN, A_NOPIN, A_DUR, A_NODUR, A_WIPE, A_N };
+enum Act { A_PIN, A_DUR, A_NODUR, A_WIPE, A_N };   // the chip key only with a PIN (or a long phrase): never alone; no "remove PIN" (erase instead)
 Mode s_mode = LIST;
 int  s_sel = 0;
 int  s_act[A_N]; int s_actN = 0;
@@ -123,24 +123,16 @@ char s_rc[ks::RC_DIGITS + 1] = "";
 const char* s_msg = "";
 uint32_t s_wipeArm = 0;
 bool s_duressLost = false;
-// the first start: the offer to bind the device key to the chip comes by itself, once (a copy of the flash of an
-// unbound device makes a twin of it: same identity, same counters). "Later" = SETTINGS > SECURITY.
-bool s_first = false, s_firstDone = false;
-bool askedBefore() { Preferences p; p.begin("sec", true); bool a = p.getBool("asked", false); p.end(); return a; }
-void markAsked() { Preferences p; p.begin("sec", false); p.putBool("asked", true); p.end(); }
 
 const char* stateText() {
-  if (ks::state() == ks::PLAIN) return L("not protected", "не захищено");
   if (ks::chipBound() && ks::pinSet()) return L("chip + PIN", "чип + PIN");
-  if (ks::chipBound()) return L("bound to the chip", "прив'язано до чипа");
+  if (ks::state() == ks::PLAIN || ks::chipBound()) return L("not protected", "не захищено");   // (bound, no PIN: it opens by itself)
   return L("passphrase", "фраза");
 }
 void value(char* v) { snprintf(v, 96, "%s", stateText()); }      // SETTINGS row
 void build() {
   s_actN = 0;
-  if (!ks::chipBound() && !ks::pinSet() && ks::chipKey() == 0) s_act[s_actN++] = A_BIND;
   s_act[s_actN++] = A_PIN;
-  if (ks::pinSet() && ks::chipBound()) s_act[s_actN++] = A_NOPIN;
   if (ks::pinSet()) s_act[s_actN++] = A_DUR;
   if (ks::duressSet()) s_act[s_actN++] = A_NODUR;
   s_act[s_actN++] = A_WIPE;
@@ -148,9 +140,7 @@ void build() {
 }
 const char* actName(int a) {
   switch (a) {
-    case A_BIND:  return L("BIND TO THIS CHIP", "ПРИВ'ЯЗАТИ ДО ЧИПА");
     case A_PIN:   return ks::pinSet() ? L("CHANGE PIN", "ЗМІНИТИ PIN") : L("SET PIN", "ВСТАНОВИТИ PIN");
-    case A_NOPIN: return L("REMOVE PIN", "ПРИБРАТИ PIN");
     case A_DUR:   return ks::duressSet() ? L("CHANGE DURESS PIN", "ЗМІНИТИ ТРИВОЖНИЙ PIN") : L("DURESS PIN", "ТРИВОЖНИЙ PIN");
     case A_NODUR: return L("REMOVE DURESS PIN", "ПРИБРАТИ ТРИВОЖНИЙ PIN");
     default:      return L("ERASE EVERYTHING", "СТЕРТИ ВСЕ");
@@ -158,19 +148,13 @@ const char* actName(int a) {
 }
 const char* actInfo(int a) {
   switch (a) {
-    case A_BIND:  return L("a copy of the memory is useless elsewhere", "копія пам'яті марна на іншому пристрої");
     case A_PIN:   return ks::chipKey() == -1 ? L("12+ characters", "12+ символів") : L("6+ digits", "6+ цифр");
-    case A_NOPIN: return L("opens by itself on this chip", "відкривається сам на цьому чипі");
     case A_DUR:   return L("typed instead of the PIN: erases silently", "замість PIN: тихо стирає все");
     case A_NODUR: return "";
     default:      return L("keys, chats, settings", "ключі, чати, налаштування");
   }
 }
-void open() { s_first = false; s_mode = LIST; s_sel = 0; build(); pinent::clear(); pinent::wipeBuf(s_p1, sizeof(s_p1)); pinent::wipeBuf(s_rc, sizeof(s_rc)); }
-// at start: true = show the offer now (not protected, the chip key slot is free, not asked before)
-bool firstAsk() { return ks::state() == ks::PLAIN && ks::chipKey() == 0 && !askedBefore(); }
-void openFirst() { open(); s_first = true; s_firstDone = false; s_flow = A_BIND; s_mode = CONSENT; }
-bool firstDone() { bool d = s_firstDone; s_firstDone = false; return d; }    // the first-start offer is over: home
+void open() { s_mode = LIST; s_sel = 0; build(); pinent::clear(); pinent::wipeBuf(s_p1, sizeof(s_p1)); pinent::wipeBuf(s_rc, sizeof(s_rc)); }
 void done() { pinent::clear(); pinent::wipeBuf(s_p1, sizeof(s_p1)); }
 const char* errText(int e) {
   switch (e) {
@@ -198,7 +182,7 @@ void run(bool bind) {
     s_msg = e ? errText(e) : L("done", "готово"); s_mode = MSG; return;
   }
   const bool hadDuress = ks::duressSet();
-  e = ks::protect(bind, s_flow == A_NOPIN ? "" : s_p1, s_rc);
+  e = ks::protect(bind, s_p1, s_rc);
   done(); build();
   if (e) { s_msg = errText(e); s_mode = MSG; buzzer::error(); return; }
   s_duressLost = hadDuress;                                 // a new salt: the duress PIN has to be set again
@@ -217,15 +201,8 @@ void compose() {
       txt(t, 12, y + 27, fS, DIM);
     }
     foot(L("\xE2\x96\xB2\xE2\x96\xBC SELECT  \xE2\x8F\x8E OPEN", "\xE2\x96\xB2\xE2\x96\xBC ВИБІР  \xE2\x8F\x8E ВІДКРИТИ"));
-  } else if (s_mode == CONSENT && s_first) {
-    txt(L("Protect this device's keys?", "Захистити ключі пристрою?"), 160, 64, fM, FG, 0);
-    txt(L("a key is written into the chip: IRREVERSIBLE", "ключ записується в чип: НЕЗВОРОТНО"), 160, 92, fS, AC, 0);
-    txt(L("a copy of the memory is useless elsewhere", "копія пам'яті марна на іншому пристрої"), 160, 112, fS, FG, 0);
-    txt(L("USB / web flashing keep working", "прошивка через USB і веб працює далі"), 160, 130, fS, FG, 0);
-    txt(L("later: SETTINGS > SECURITY", "пізніше: НАЛАШТУВАННЯ > ЗАХИСТ"), 160, 156, fS, DIM, 0);
-    foot(L("\xE2\x8F\x8E YES   HOLD = LATER", "\xE2\x8F\x8E ТАК   УТРИМ. = ПІЗНІШЕ"));
   } else if (s_mode == CONSENT) {
-    txt(L("Write a key into the chip?", "Записати ключ у чип?"), 160, 72, fM, FG, 0);
+    txt(L("The PIN binds to this chip", "PIN прив'язується до чипа"), 160, 72, fM, FG, 0);
     txt(L("IRREVERSIBLE: one fuse block of the chip", "НЕЗВОРОТНО: одна комірка чипа"), 160, 98, fS, AC, 0);
     txt(L("USB / web flashing keep working", "прошивка через USB і веб працює далі"), 160, 118, fS, FG, 0);
     txt(L("the data cannot move to another board", "дані не перенести на іншу плату"), 160, 136, fS, FG, 0);
@@ -262,7 +239,10 @@ void step(int d) {
   if (s_mode == PIN1 || s_mode == PIN2) pinent::step(d);
 }
 void pinDone() {
-  if (s_mode == PIN1) { memcpy(s_p1, pinent::s_buf, sizeof(s_p1)); pinent::clear(); s_mode = PIN2; return; }
+  if (s_mode == PIN1) {
+    if (!pinent::s_buf[0]) { done(); s_msg = errText(ks::E_SHORT); s_mode = MSG; buzzer::error(); return; }   // an empty PIN: never (removing has its own row)
+    memcpy(s_p1, pinent::s_buf, sizeof(s_p1)); pinent::clear(); s_mode = PIN2; return;
+  }
   const bool same = strcmp(s_p1, pinent::s_buf) == 0;
   pinent::clear();
   if (!same) { done(); s_msg = L("the two do not match", "не збігаються"); s_mode = MSG; buzzer::error(); return; }
@@ -273,22 +253,16 @@ void press() {
   switch (s_mode) {
     case LIST: {
       s_flow = s_act[s_sel];
-      if (s_flow == A_BIND) s_mode = CONSENT;
-      else if (s_flow == A_PIN || s_flow == A_DUR) { pinent::clear(); s_mode = PIN1; }
-      else if (s_flow == A_NOPIN || s_flow == A_NODUR) { done(); run(false); }
+      if (s_flow == A_PIN || s_flow == A_DUR) { pinent::clear(); s_mode = PIN1; }
+      else if (s_flow == A_NODUR) { done(); run(false); }
       else { s_wipeArm = 0; s_mode = WIPE; }
       return;
     }
-    case CONSENT:
-      if (s_first) markAsked();
-      run(true);
-      if (s_first && s_mode == MSG) s_first = false;            // it failed: the message, then the list
-      return;
+    case CONSENT: run(true); return;                          // the PIN with the chip key
     case PIN1: case PIN2: if (pinent::press() == 1) pinDone(); return;
     case RC:
       pinent::wipeBuf(s_rc, sizeof(s_rc)); build();
       if (s_duressLost) { s_duressLost = false; s_msg = L("set the duress PIN again", "встановіть тривожний PIN ще раз"); s_mode = MSG; }
-      else if (s_first) { s_first = false; s_firstDone = true; s_mode = LIST; }   // the first-start offer: back home
       else s_mode = LIST;
       return;
     case WIPE:
@@ -300,7 +274,6 @@ void press() {
 void key(uint8_t k) { if ((s_mode == PIN1 || s_mode == PIN2) && pinent::key(k) == 1) pinDone(); }
 // hold / Esc: false = leave the page
 bool back() {
-  if (s_mode == CONSENT && s_first) { markAsked(); s_first = false; s_firstDone = true; return false; }   // "later"
   if (s_mode == LIST) return false;
   if (s_mode == RC) return true;                      // the code is shown until it is confirmed
   done(); s_mode = LIST; build(); return true;

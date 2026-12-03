@@ -89,8 +89,13 @@ void step() {
     Serial.printf("SOS: sent #%d (%s), next in %lu s\n", s_sent, t, (unsigned long)(interval(now - s_t0) / 1000));
   } else s_next = now + 2000;                   // budget / radio: try again soon
 }
+volatile bool s_acksDirty = false;      // saveAcks() wanted by the chat task: its stack is in PSRAM, so no flash writes there
 void task(void*) {
-  for (;;) { vTaskDelay(pdMS_TO_TICKS(200)); step(); }
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(200));
+    if (s_acksDirty) { s_acksDirty = false; saveAcks(); }   // this task's stack is internal: NVS may be written here
+    step();
+  }
 }
 
 // ---------------------------------------------------------------- parsing
@@ -107,7 +112,7 @@ bool onText(uint32_t from, uint32_t to, const char* t) {
       if (!have && s_ackN < ACK_N) { s_acks[s_ackN++] = {from, now}; added = true; }
     }
     portEXIT_CRITICAL(&s_mux);
-    if (added) saveAcks();
+    if (added) s_acksDirty = true;                                 // saved by the SOS task (we run in the chat task)
   }
   if (to != chat::ALL) return false;
   int ty; bool hp, lf, cancel, machine; double la, lo;
@@ -211,10 +216,10 @@ bool start(int type) {
   portENTER_CRITICAL(&s_mux);
   s_type = type >= 0 && type < TYPE_N ? type : GENERAL;
   s_t0 = millis(); s_sent = 1; s_ackN = 0; s_cancelAt = 0;
-  { Preferences p; p.begin("sos", false); p.remove("acks"); p.end(); }
   s_next = s_t0 + interval(0);
   s_on = true;
   portEXIT_CRITICAL(&s_mux);
+  { Preferences p; p.begin("sos", false); p.remove("acks"); p.end(); }   // flash: never inside the critical section
   char t[80]; buildText(t, sizeof(t), 1);
   chat::sendText(chat::ALL, t);                 // the first one goes through the chat: it stays in the history
   saveState();

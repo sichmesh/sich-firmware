@@ -157,7 +157,7 @@ void toVerify(uint32_t id) {
 void waitLine(int y, sn::PairState ps) {
   const char* s;
   if (!orlyk::isOn() || orlyk::link() == orlyk::L_OFF) s = L("switched off", "вимкнено");
-  else if (orlyk::link() == orlyk::L_NO_WIFI) s = L("no Wi-Fi or phone: SETTINGS > BLUETOOTH", "немає Wi-Fi чи телефона: НАЛАШТ. > BLUETOOTH");
+  else if (orlyk::link() == orlyk::L_NO_WIFI) s = L("no Wi-Fi or phone: SETTINGS > LINK", "немає Wi-Fi чи телефона: НАЛАШТ. > ЗВ'ЯЗОК");
   else if (linkBad()) s = orlyk::linkError();
   else if (ps == sn::P_INVITE_WAIT) s = L("waiting for the other device...", "чекаю інший пристрій...");
   else if (ps == sn::P_JOIN_WAIT) s = L("connecting to them...", "з'єднуюсь...");

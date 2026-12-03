@@ -1,6 +1,14 @@
 #pragma once
 #include <Arduino.h>
 #include <RadioLib.h>
+// ─── версія прошивки (одна для всіх плат цієї прошивки) ──────────────────────
+// Окрема лінійка: P4 — 0.x-p4.
+// Бети: 2.0.0-beta.1 < 2.0.0-beta.2 < … < 2.0.0-rc.1 < 2.0.0 (fwupd::cmpVersion).
+#define FW_VERSION "2.0.0-beta.14"
+
+#ifdef SICH_HELTEC_V4
+#include "board_heltec_v4.h"     // the same firmware on a Heltec WiFi LoRa 32 V4 (env heltec-v4)
+#else
 // ============================================================================
 //  SICH-S3 — карта пінів
 //  Плата: ESP32-S3-DevKitC-1 / клон HW-678, модуль WROOM-1-N16R8
@@ -105,10 +113,6 @@ constexpr uint8_t ENC_DT   = 5;   // PA5
 constexpr uint8_t ENC_SW   = 6;   // PA6
 }  // namespace mcpio
 
-// ─── версія прошивки ─────────────────────────────────────────────────────────
-// Окрема лінійка: P4 — 0.x-p4.
-// Бети: 2.0.0-beta.1 < 2.0.0-beta.2 < … < 2.0.0-rc.1 < 2.0.0 (fwupd::cmpVersion).
-#define FW_VERSION "2.0.0-beta.12"
 #define FW_BOARD   "SICH-S3 (ESP32-S3)"
 #define FW_BOARD_SHORT "S3"      // the device name in the web panel and its recovery page
 
@@ -216,3 +220,4 @@ constexpr uint16_t CYAN   = 0xD7F6;
 constexpr uint16_t SOSC   = 0xD7F6;
 constexpr uint16_t AMBER  = 0xD7F6;
 }  // namespace col
+#endif  // SICH_HELTEC_V4

@@ -83,7 +83,7 @@ void radio(int sel, int edit, float eF, int eSf, float eBw, int eTx) {
       case 2: snprintf(v, sizeof(v), "%.3f", e ? eF : mesh::freqMHz()); row(y, L("FREQUENCY, MHz", "ЧАСТОТА, МГц"), "", v, K_VAL, false, s, e); break;
       case 3: snprintf(v, sizeof(v), "%d", e ? eSf : mesh::sf()); row(y, L("SPREADING (SF)", "РОЗШИРЕННЯ (SF)"), "", v, K_VAL, false, s, e); break;
       case 4: snprintf(v, sizeof(v), "%.0f", e ? eBw : mesh::bwKHz()); row(y, L("BANDWIDTH, kHz", "СМУГА, кГц"), "", v, K_VAL, false, s, e); break;
-      case 5: { snprintf(v, sizeof(v), "%d dBm", (e ? eTx : mesh::txPower()) + mesh::PA_GAIN_DB);
+      case 5: { snprintf(v, sizeof(v), "%d dBm", mesh::outOf(e ? eTx : mesh::txPower()));
               char lim[40]; snprintf(lim, sizeof(lim), "%s %d dBm", L("max here", "макс. тут"), mesh::txOutMax());
               row(y, L("POWER", "ПОТУЖНІСТЬ"), lim, v, K_VAL, false, s, e); } break;
       case 6: row(y, L("RELAY", "РЕТРАНСЛЯЦІЯ"), L("pass on others' messages", "передавати чужі повідомлення"), "", K_TOG, mesh::relayOn(), s, false); break;

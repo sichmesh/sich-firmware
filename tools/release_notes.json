@@ -1,16 +1,16 @@
 {
-  "2.0.0-beta.12": {
+  "2.0.0-beta.14": {
     "en": [
-      "Encrypted, signed radio messages",
-      "Direct messages only the receiver reads",
-      "Join from afar with an 8-digit code",
-      "Keys bound to the chip; excluding members"
+      "Heltec V4 with the SICH Mesh app",
+      "Chats: the open network, ours, private",
+      "Delete a chat or clear its history",
+      "The chip key only together with a PIN"
     ],
     "uk": [
-      "Шифровані й підписані повідомлення",
-      "Особисті читає лише отримувач",
-      "Приєднання здалеку за кодом із 8 цифр",
-      "Ключі прив'язані до чипа; виключення учасників"
+      "Heltec V4 із застосунком SICH Mesh",
+      "Чати: відкрита мережа, наша, особисті",
+      "Видалити чат або очистити історію",
+      "Ключ у чипі лише разом із PIN"
     ]
   }
 }
