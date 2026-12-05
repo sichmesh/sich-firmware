@@ -7,6 +7,8 @@ follow the same rules.
 
 ## Hardware (pins: `include/config.h`, exactly as soldered)
 
+To build one: interactive wiring diagram and parts list in [sich-s3](https://github.com/sichmesh/sich-s3) — [open the diagram](https://sichmesh.github.io/sich-s3/).
+
 - ESP32-S3 N16R8 devkit (HW-678 clone of DevKitC-1)
 - LoRa 868 E22-900M30S (SX1262) + LoRa 433 E22-400M30S (SX1268), shared SPI 5/6/7
 - ST7789V 2" 240x320, landscape
