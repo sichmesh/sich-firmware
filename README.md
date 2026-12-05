@@ -1,5 +1,8 @@
 # SICH MESH firmware: SICH-S3 and Heltec V4
 
+[![Discord](https://img.shields.io/badge/Discord-join-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/zpVgjRxdQJ)
+[![YouTube](https://img.shields.io/badge/YouTube-Brain%20From%20Ukraine-FF0000?style=flat-square&logo=youtube&logoColor=white)](https://www.youtube.com/@BrainFromUkraine)
+
 SICH MESH for the ESP32-S3 communicator (2" 320x240 screen, rotary encoder, CardKB) and, from the
 same source tree, for the Heltec WiFi LoRa 32 V4 (868 MHz, OLED, one button, controlled from the
 SICH Mesh app over Bluetooth: [docs/heltec-v4.md](docs/heltec-v4.md)). Both talk to each other and
