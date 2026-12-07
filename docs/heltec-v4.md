@@ -88,8 +88,17 @@ keeps SPI3): the module's **CS, MOSI, CLK, MISO straight into 48, 47, 33, 34** (
 power or ground)** and **35 (the LED)**: the module's 3V3 and GND pins are cut or bent away from them.
 
 Found at start-up (20 MHz, then 4 MHz when the module does not take that). With a card the chats and the files
-are kept on it; without one, in the internal flash as before. DEVICE > diagnostics in the app shows `sd` with its
+are kept on it; without one, in the internal flash. DEVICE > diagnostics in the app shows `sd` with its
 size or `missing`; `status.hw.sd` is true while a card is in.
+
+## Firmware updates
+
+- **Through the SICH Mesh app** (`docs/phone-link.md` section 5.1): the app reads this board's signed release list
+  (`https://flasher.sichmesh.org/firmware/heltec-v4/latest.json`) and, on the user's OK, sends the new firmware over
+  Bluetooth. The board checks the signature, the variant and the image before it writes and again at the end, then
+  starts the new firmware on probation: if it restarts or hangs in its first 30 s, the previous one starts again.
+  Settings, keys and files stay.
+- **With a USB cable**: the browser flasher (flasher.sichmesh.org, device "Heltec V4") or `pio run -e heltec-v4 -t upload`.
 
 ## Not on this board yet
 
