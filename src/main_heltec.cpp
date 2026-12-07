@@ -1114,7 +1114,7 @@ void setup() {
   websrv::loadAuth();
   radiotrial::boot();            // radio settings tried from the app and never kept: the old ones back
   bondsCheck();                  // Bluetooth bonds of another firmware (Meshtastic) go before NimBLE starts
-  phonelink::begin(webapi::api, webapi::push, wifinet::apSsid());
+  phonelink::begin(webapi::phoneApi, webapi::push, wifinet::apSsid());
   if (!phonelink::isOn()) phonelink::setOn(true);   // the app is the only control: Bluetooth is always on
   oledui::boot::progress(62, 150);
   oledui::boot::result("BLUETOOTH", phonelink::isOn() ? "ON" : "OFF", phonelink::isOn());

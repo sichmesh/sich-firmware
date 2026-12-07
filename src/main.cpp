@@ -1021,7 +1021,7 @@ void setup() {
     orlyk::begin();            // ORLYK: contacts + keys sealed on the card; talks to the relay while on Wi-Fi
     websrv::loadAuth();          // web panel login (first start: a random password shown in SETTINGS > WEB PANEL)
     websrv::setApi(webapi::api);
-    phonelink::begin(webapi::api, webapi::push, wifinet::apSsid());   // Bluetooth for the SICH Mesh app (off unless the user turned it on)
+    phonelink::begin(webapi::phoneApi, webapi::push, wifinet::apSsid());   // Bluetooth for the SICH Mesh app (off unless the user turned it on)
     websrv::setPush(webapi::push);
     if (sdcard::state() == sdcard::MOUNTED && webpkg::pendingOnSd()) webpkg::installFromSd();   // a new panel copied to the card
     webctl::begin();             // the web panel, if it was on

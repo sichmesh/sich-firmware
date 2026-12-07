@@ -1,16 +1,12 @@
 {
-  "2.0.0-beta.14": {
+  "2.0.0-beta.15": {
     "en": [
-      "Heltec V4 with the SICH Mesh app",
-      "Chats: the open network, ours, private",
-      "Delete a chat or clear its history",
-      "The chip key only together with a PIN"
+      "Firmware update through the SICH Mesh app",
+      "Heltec V4: updates from the phone, no cable"
     ],
     "uk": [
-      "Heltec V4 із застосунком SICH Mesh",
-      "Чати: відкрита мережа, наша, особисті",
-      "Видалити чат або очистити історію",
-      "Ключ у чипі лише разом із PIN"
+      "Оновлення прошивки через застосунок SICH Mesh",
+      "Heltec V4: оновлення з телефона, без кабелю"
     ]
   }
 }

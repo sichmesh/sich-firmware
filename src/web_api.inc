@@ -8,6 +8,8 @@
 //  Included by main.cpp after the UI files (it uses their settings).
 // ============================================================
 
+#include "mbedtls/base64.h"
+
 // ---------------------------------------------------------------- radio trial
 // New link settings from the browser run for 60 s; KEEP makes them stay, otherwise the old ones
 // come back by themselves (also after a restart: the old ones wait in NVS until KEEP).
@@ -63,6 +65,51 @@ void boot() {                            // a trial that was never confirmed: ba
 }
 void tick() { if (s_on && millis() - s_t0 >= TRIAL_MS) { revert("not confirmed in 60 s"); buzzer::error(); } }
 }  // namespace radiotrial
+
+// ---------------------------------------------------------------- firmware from the phone (docs/phone-link.md §5.1)
+// The app reads the signed feed (status "feed"); on the user's OK it sends the .sfw in blocks:
+// fw.begin {hdr, size} -> fw.data {off, d} ... -> fw.end. The same fwupd checks as the browser upload
+// (the signature before a single byte is written, variant, chip, image hash, probation + rollback),
+// and like the online update only a version newer than the running one. Left for 30 s: dropped.
+namespace phonefw {
+constexpr size_t   BLOCK   = 4096;                 // bytes of the file in one fw.data (base64 in the JSON)
+constexpr uint32_t IDLE_MS = 30000;
+bool     s_on = false;
+size_t   s_off = 0, s_total = 0, s_lastOff = (size_t)-1, s_lastLen = 0;   // offsets in the whole .sfw
+uint32_t s_t = 0;
+uint8_t* s_buf = nullptr;                         // internal RAM: the flash writes come from here
+char     s_ver[25] = "";
+char     s_tok[17] = "";                          // fw.begin's answer: fw.data / fw.end / fw.abort must carry it
+uint32_t s_restartAt = 0;                         // fw.end done: restart then (later while an SOS is on)
+bool     s_viaPhone = false;                      // the call came over Bluetooth (webapi::phoneApi), not the web panel
+
+bool active() { return s_on; }
+void drop(const char* why) {
+  if (!s_on) return;
+  s_on = false;
+  if (fwupd::active()) fwupd::abort();
+  free(s_buf); s_buf = nullptr;
+  Serial.printf("FW (phone): %s stopped: %s\n", s_ver, why);
+}
+void tick() {
+  if (s_on && millis() - s_t > IDLE_MS) drop("no data from the phone for 30 s");
+  // the same rule as fwnet: no restart while an SOS is on or one was heard; after it, the countdown starts again
+  if (s_restartAt && (sos::active() || sos::inActive() > 0)) s_restartAt = millis() + 1500;
+}
+bool restartDue() { return s_restartAt && (int32_t)(millis() - s_restartAt) >= 0; }
+
+// why no update can start now (nullptr = it can); the same rules for the browser and the phone
+const char* blocker(char* m, size_t n) {
+  if (sos::active()) return "an SOS is on: update after it is cancelled";
+  if (s_on || fwupd::active() || fwupd::ready()) return "a firmware is already being written or waits for its restart";
+  if (fwnet::busy()) return "the device is updating itself over the internet right now";
+  if (fwupd::probation()) {
+    snprintf(m, n, "the new firmware is still being checked: try again in %u s", (unsigned)(fwupd::probationLeftMs() / 1000 + 1));
+    return m;
+  }
+  return nullptr;
+}
+}  // namespace phonefw
 
 namespace webctl {
 
@@ -161,6 +208,8 @@ void tick() {
   }
   websrv::service();
   radiotrial::tick();
+  phonefw::tick();
+  if (phonefw::restartDue() && !s_rebootAt) s_rebootAt = millis();
   {                                                // the open panels learn about new / changed messages at once
     static uint32_t seen = 0, tEv = 0;
     uint32_t rev = chat::changed();
@@ -246,6 +295,10 @@ void putStatus(JsonDocument& d) {
   }
   if (fwupd::probation()) n["fwCheck"] = fwupd::probationLeftMs() / 1000;
   if (websrv::transferring()) { JsonObject x = d["xfer"].to<JsonObject>(); x["what"] = websrv::transferWhat(); x["pct"] = websrv::transferPct(); }
+  else if (phonefw::active()) {                 // a firmware coming from the phone
+    JsonObject x = d["xfer"].to<JsonObject>(); char w[48]; snprintf(w, sizeof(w), "firmware %s", phonefw::s_ver); x["what"] = w; x["pct"] = fwupd::percent();
+  }
+  n["feed"] = FW_FEED_URL;                      // the signed release feed of this board (the app checks it for updates)
 
   JsonObject l = d["lora"].to<JsonObject>();
   l["on"] = mesh::isEnabled(); l["ok"] = mesh::radioOk(); l["paused"] = mesh::paused();
@@ -1364,6 +1417,87 @@ int scanOp(const char* op, const char* body, String& out) {
   putScan(d, scanView(in["view"] | "nodes")); serializeJson(d, out); return 200;
 }
 
+// fw.begin / fw.data / fw.end / fw.abort: a firmware from the phone (phonefw, above)
+int phoneFw(const char* op, const char* body, String& out) {
+  using namespace phonefw;
+  JsonDocument in, d;
+  // only the app writes a firmware this way; the web panel has its own upload (websrv: whole file, _fw.can)
+  if (!s_viaPhone) { out = "{\"error\":\"only from the SICH Mesh app\"}"; return 403; }
+  if (deserializeJson(in, body)) return bad(out, "", "the body is not JSON");
+  if (strcmp(op, "fw.begin")) {                         // the rest belong to one transfer: its token
+    const char* t = in["t"] | "";
+    if (!s_on) { out = "{\"error\":\"no firmware transfer is running\"}"; return 409; }
+    if (strcmp(t, s_tok)) { out = "{\"error\":\"another transfer is running\"}"; return 409; }
+  }
+  if (!strcmp(op, "fw.abort")) { drop("cancelled in the app"); out = "{\"ok\":true}"; return 200; }
+
+  if (!strcmp(op, "fw.begin")) {
+    // only the one paired phone gets here (s_viaPhone): its new start replaces its own earlier one that
+    // lost its answers (a dropped link, a fw.begin answer that never arrived). This holds because phonelink stops
+    // advertising while a phone is connected (one connection at a time): keep it so, or tie the transfer to s_conn.
+    if (s_on) drop("started again from the app");
+    char m[96]; const char* why = blocker(m, sizeof(m));
+    if (!why && websrv::transferring()) why = "an upload is running: wait for it to finish";
+    if (why) { bad(out, "", why); return 409; }
+    const char* hb = in["hdr"] | "";
+    size_t size = in["size"] | (size_t)0, hl = 0;
+    uint8_t h[fwupd::HDR];
+    if (mbedtls_base64_decode(h, sizeof(h), &hl, (const uint8_t*)hb, strlen(hb)) || hl != fwupd::HDR) return bad(out, "hdr", "not a firmware header");
+    if (size < fwupd::HDR + 1024 || size > (8u << 20)) return bad(out, "size", "wrong size");
+    fwupd::Hdr x;
+    int e = fwupd::parseHeader(h, x);                   // the signature first: nothing unsigned goes further
+    if (!e && fwupd::cmpVersion(x.version, FW_VERSION) <= 0) {
+      d["error"] = "not newer than the running firmware"; d["running"] = FW_VERSION; d["offered"] = x.version;
+      serializeJson(d, out); return 409;
+    }
+    s_buf = e ? nullptr : (uint8_t*)heap_caps_malloc(BLOCK, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!e && !s_buf) { out = "{\"error\":\"out of memory\"}"; return 503; }
+    if (!e) e = fwupd::begin(h, size);
+    if (e) {
+      free(s_buf); s_buf = nullptr;
+      d["error"] = fwupd::errText(e); d["code"] = e; serializeJson(d, out); return 422;
+    }
+    s_on = true; s_off = fwupd::HDR; s_total = size; s_lastOff = (size_t)-1; s_lastLen = 0; s_t = millis();
+    snprintf(s_ver, sizeof(s_ver), "%s", x.version);
+    snprintf(s_tok, sizeof(s_tok), "%08lx%08lx", (unsigned long)esp_random(), (unsigned long)esp_random());
+    Serial.printf("FW (phone): %s -> %s, %u bytes\n", FW_VERSION, s_ver, (unsigned)size);
+    d["ok"] = true; d["version"] = s_ver; d["t"] = s_tok; d["block"] = BLOCK; d["next"] = s_off;
+    serializeJson(d, out); return 200;
+  }
+
+  if (!strcmp(op, "fw.data")) {
+    size_t off = in["off"] | (size_t)0, n = 0;
+    const char* b64 = in["d"] | "";
+    if (mbedtls_base64_decode(s_buf, BLOCK, &n, (const uint8_t*)b64, strlen(b64)) || !n) return bad(out, "d", "not base64 / too long");
+    if (off == s_lastOff && n == s_lastLen && off + n == s_off) {   // its answer was lost: the phone sent it again
+      d["ok"] = true; d["next"] = s_off; d["pct"] = fwupd::percent(); serializeJson(d, out); return 200;
+    }
+    if (off != s_off) { d["error"] = "wrong offset"; d["next"] = s_off; serializeJson(d, out); return 409; }
+    if (s_off + n > s_total) { drop("more data than the header said"); return bad(out, "d", "more data than the header said"); }
+    int e = fwupd::write(s_buf, n);
+    if (e) {                                            // fwupd already threw the half-written slot away
+      drop(fwupd::errText(e));
+      d["error"] = fwupd::errText(e); d["code"] = e; serializeJson(d, out); return 422;
+    }
+    s_lastOff = off; s_lastLen = n; s_off += n; s_t = millis();
+    d["ok"] = true; d["next"] = s_off; d["pct"] = fwupd::percent(); serializeJson(d, out); return 200;
+  }
+
+  if (!strcmp(op, "fw.end")) {
+    if (s_off != s_total) { d["error"] = "not all of the file arrived"; d["next"] = s_off; serializeJson(d, out); return 409; }
+    int e = fwupd::finish();                            // the image hash, then the bootloader's own image check
+    s_on = false; free(s_buf); s_buf = nullptr;
+    if (e) {
+      Serial.printf("FW (phone): %s refused at the end: %s\n", s_ver, fwupd::errText(e));
+      d["error"] = fwupd::errText(e); d["code"] = e; serializeJson(d, out); return 422;
+    }
+    Serial.printf("FW (phone): %s written, restarting into it\n", s_ver);
+    s_restartAt = millis() + 1500;                      // the answer goes out first; the new one starts on probation
+    d["ok"] = true; d["version"] = s_ver; d["restart"] = true; serializeJson(d, out); return 200;
+  }
+  return bad(out, "op", "unknown");
+}
+
 int api(const char* op, const char* body, String& out) {
   JsonDocument d;
   if (ks::locked()) {                                   // keystore.h: nothing personal before the PIN
@@ -1530,9 +1664,10 @@ int api(const char* op, const char* body, String& out) {
   if (!strcmp(op, "files.del")) return filesDel(body, out);
   if (!strcmp(op, "files.use")) return filesUse(body, out);
   if (!strcmp(op, "fw")) { putFw(d); serializeJson(d, out); return 200; }
+  if (!strncmp(op, "fw.", 3) && strcmp(op, "fw.rollback")) return phoneFw(op, body, out);
   if (!strcmp(op, "fw.rollback")) {
     if (sos::active()) { bad(out, "", "an SOS is on: no restart now"); return 409; }
-    if (websrv::transferring() || fwupd::active()) { bad(out, "", "an upload is running: wait for it to finish"); return 409; }
+    if (websrv::transferring() || fwupd::active() || phonefw::active()) { bad(out, "", "an upload is running: wait for it to finish"); return 409; }
     int e = fwupd::rollback();
     if (e) { d["error"] = "no earlier firmware to go back to"; serializeJson(d, out); return 409; }
     webctl::s_rebootAt = millis() + 1500;
@@ -1540,10 +1675,8 @@ int api(const char* op, const char* body, String& out) {
   }
   // internal (asked by the server itself)
   if (!strcmp(op, "_fw.can")) {
-    if (sos::active()) { bad(out, "", "an SOS is on: update after it is cancelled"); return 409; }
-    if (fwupd::active() || fwupd::ready()) { bad(out, "", "a firmware is already written: restart first"); return 409; }
-    if (fwnet::busy()) { bad(out, "", "the device is updating itself over the internet right now"); return 409; }
-    if (fwupd::probation()) { char m[96]; snprintf(m, sizeof(m), "the new firmware is still being checked: try again in %u s", (unsigned)(fwupd::probationLeftMs() / 1000 + 1)); bad(out, "", m); return 409; }
+    char m[96]; const char* why = phonefw::blocker(m, sizeof(m));
+    if (why) { bad(out, "", why); return 409; }
     out = "{\"ok\":true}"; return 200;
   }
   if (!strcmp(op, "_up.can")) return upCan(body, out);
@@ -1551,9 +1684,17 @@ int api(const char* op, const char* body, String& out) {
   if (!strcmp(op, "_dl.chat")) { chatText(out); return 200; }
   if (!strcmp(op, "_dl.diag")) { diagJson(out); return 200; }
   if (!strcmp(op, "reboot")) {
-    if (websrv::transferring() && !fwupd::ready()) { bad(out, "", "an upload is running: wait for it to finish"); return 409; }
+    if ((websrv::transferring() || phonefw::active()) && !fwupd::ready()) { bad(out, "", "an upload is running: wait for it to finish"); return 409; }
     webctl::s_rebootAt = millis() + 800; out = "{\"ok\":true}"; return 200; }
   d["error"] = "unknown"; serializeJson(d, out); return 404;
+}
+
+// the API as the phone link calls it (main: phonelink::begin): the same operations, plus the firmware transfer
+int phoneApi(const char* op, const char* body, String& out) {
+  phonefw::s_viaPhone = true;
+  int r = api(op, body, out);
+  phonefw::s_viaPhone = false;
+  return r;
 }
 
 void push(String& out) {

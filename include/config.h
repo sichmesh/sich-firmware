@@ -4,7 +4,7 @@
 // ─── версія прошивки (одна для всіх плат цієї прошивки) ──────────────────────
 // Окрема лінійка: P4 — 0.x-p4.
 // Бети: 2.0.0-beta.1 < 2.0.0-beta.2 < … < 2.0.0-rc.1 < 2.0.0 (fwupd::cmpVersion).
-#define FW_VERSION "2.0.0-beta.14"
+#define FW_VERSION "2.0.0-beta.15"
 
 #ifdef SICH_HELTEC_V4
 #include "board_heltec_v4.h"     // the same firmware on a Heltec WiFi LoRa 32 V4 (env heltec-v4)

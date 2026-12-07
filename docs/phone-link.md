@@ -43,8 +43,8 @@ internet; for ORLYK it sees only sealed frames of a fixed size, exactly what the
 - Both characteristics need an **encrypted, authenticated** link: nothing is read or written before
   the pairing. A phone that is not paired gets "insufficient authentication" and Android opens its
   pairing dialog by itself.
-- The API over Bluetooth is what a logged-in web panel may do. Firmware and map uploads are not part
-  of version 1.
+- The API over Bluetooth is what a logged-in web panel may do. A firmware update goes through the API
+  too (section 5.1); map uploads are not part of version 1.
 
 ## 3. GATT
 
@@ -97,6 +97,38 @@ type (1) | id (1) | idx (2, big-endian) | data (0 .. MTU − 7)
   answer counts as a network error and ORLYK tries again at its next rhythm tick. The phone must not
   change, keep or log the bytes; it sends them with `Content-Type: application/octet-stream` and
   no cookies, the same for every device.
+
+### 5.1 Firmware update through the phone
+
+Every device updates the same way: on Wi-Fi it reads its signed release feed itself (`src/fwnet.cpp`);
+without Wi-Fi the app does it for the device it is connected to.
+
+1. `status` carries `node.feed`: the URL of this board's feed (`latest.json`, signed with the release key in
+   `latest.json.sig`, the same file the device reads over Wi-Fi; the app takes it only over https from
+   `flasher.sichmesh.org`). The app downloads both, checks the signature
+   with the public key (`include/web_keys.h`), checks `variant` = `node.board` and that `version` is newer than
+   `node.fw`, and offers the update. Nothing happens without the user's OK.
+2. On OK the app downloads the `.sfw` (`url`, `size`) and sends it:
+   - `fw.begin` `{"hdr":"<the first 192 bytes, base64>","size":<whole file>}`. The device checks the signature of
+     the header before anything else, the board variant, the size, and that the version is newer than the one
+     running; then it opens the other slot. Answer `{"ok":true,"version":"…","t":"<token>","block":4096,"next":192}`.
+     The token belongs to this transfer: `fw.data`, `fw.end` and `fw.abort` carry it as `"t"`, others get 409.
+   - `fw.data` `{"t":…,"off":<offset in the file>,"d":"<at most block bytes, base64>"}`, from `next` on, one at a time.
+     Answer `{"ok":true,"next":…,"pct":…}`. The same block sent again (its answer was lost) is taken once; a wrong
+     offset gets 409 with the `next` the device expects.
+   - `fw.end` `{"t":…}`: the image hash and the bootloader's image check; on success the device restarts into the new
+     firmware 1.5 s after the answer (`{"ok":true,"restart":true}`), later while an SOS is on or was heard (the same
+     rule as the update over Wi-Fi).
+   - `fw.abort` `{"t":…}` stops it; 30 s without a block stop it too. The running firmware is never touched.
+   - A lost link: the app waits up to 25 s for it to come back and goes on from `next`. A new `fw.begin` from the
+     phone replaces its own earlier transfer that is still open.
+3. The new firmware starts on probation, as after any update (`src/fwupd.h`): if it restarts or hangs in its first
+   30 s, the bootloader goes back to the previous one. Settings, keys and files stay.
+
+These operations answer only over Bluetooth (403 from the web panel, which has its own upload).
+An update cannot start during an SOS, while another update is written or waits for its restart, while the device
+updates itself over the internet, or while a new firmware is still on probation (409 with the reason).
+`status` shows a running transfer as `xfer` `{"what":"firmware <version>","pct":…}`.
 
 ## 6. Which way ORLYK goes
 

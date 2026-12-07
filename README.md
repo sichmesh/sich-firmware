@@ -90,9 +90,11 @@ Only firmware signed with that key is accepted, over the air and from the panel 
 - THE AIR > LORA SCANNER (`docs/lora-scanner.md`): the Meshtastic, MeshCore and LoRaWAN nodes around, receive
   only, never the text of their messages; on 868 the mesh pauses while it runs. The radar shows them too.
 - GPS + compass, the map on the device, the web panel (Wi-Fi; the chats as on the device), EW (jamming) monitor,
-  signed firmware updates (online and from the browser), developer tools (7 presses on ABOUT).
+  signed firmware updates (online, from the browser, or through the SICH Mesh app: `docs/phone-link.md` 5.1),
+  developer tools (7 presses on ABOUT).
 - Heltec V4: the drum menu on the OLED (chats, nodes, SOS, radio, device), each node's card; its firmware has
-  no Wi-Fi, web panel, map, scanner, EW, voice or PIN (the app shows only what the board has).
+  no Wi-Fi, web panel, map, scanner, EW, voice or PIN (the app shows only what the board has); it updates through
+  the app or from the browser.
 
 Not yet: the locked inbox and the SOS chain.
 
@@ -102,6 +104,11 @@ Not yet: the locked inbox and the SOS chain.
 (`tools/sichv2_ref/sichv2.py`), identity / epochs / peers, the key store, the LoRa scanner's packet reader and
 plan (`tools/foreign_test`), a 4-node radio simulation
 (`ONEPCT=1` for the 1 % band), and the Heltec V4 screens (`tools/heltec_sim`).
+
+`tools/phonefw_test`: the firmware update through the phone (`docs/phone-link.md` section 5.1) with the real
+signed release files: the device side (`fwupd.cpp`, the transfer from `web_api.inc`, the link's chunks) and the
+app's own update code against it, over a link that loses answers and drops out (`build.sh`, `test.py`,
+`build_app_sim.sh`).
 
 ## License
 
